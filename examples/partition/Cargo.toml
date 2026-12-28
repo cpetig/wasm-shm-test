@@ -5,12 +5,14 @@ edition.workspace = true
 
 [dependencies]
 wasm-shm = { workspace = true }
+wit-bindgen = { workspace = true }
+futures = { workspace = true }
 
 [build-dependencies]
 symmetric-link-search = { workspace = true, optional = true }
 
 [features]
 default = ["canonical"]
-canonical = ["wasm-shm/canonical"]
+canonical = ["wasm-shm/canonical", "wit-bindgen/canonical"]
 # native build: link against the pub-sub shared library (which implements the exchange)
-symmetric = ["wasm-shm/symmetric", "dep:symmetric-link-search"]
+symmetric = ["wasm-shm/symmetric", "wit-bindgen/symmetric", "dep:symmetric-link-search"]

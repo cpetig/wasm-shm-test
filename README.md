@@ -68,6 +68,10 @@ The interface in short (`test:shm/exchange`, see the comments in
 | `detach(consumed)` | unmap; the byte count transfers ownership of the contents (see DESIGN.md) |
 | `clone()` | another handle to the same block with the same rights, e.g. to broadcast data |
 | `create-partition(start, size, mode)` | hand out a sub-range as a block of its own, read-write or read-only (see below) |
+| `lease()` | publish the valid bytes: a read-only handle, nobody can write to them until it is dropped (see below) |
+| `released()` | async, wait until there is no attachment, lease or partition of this block |
+| `read(area)` | copy the valid bytes instead of attaching the block, often faster for small ones |
+| `layout()` | size, valid bytes, alignment (8, only partitions can have less), and whether to prefer `attach` over `read` |
 | `create-local(area)` | wrap local memory as a block (native build only, likely superseded by `create-partition`) |
 
 Every handle carries rights. The constructor gives read-write, `clone` keeps
@@ -85,7 +89,14 @@ pieces of it, like an allocator. `create-partition` returns a new block for
   hand out clones of its partition
 - a partition is a block of its own (size, attach exclusion, valid bytes),
   keeps the parent's storage alive, and can be partitioned again
-- for now the parent itself keeps unrestricted access to the whole block
+- the parent can still attach the whole block, but writing is exclusive for each
+  byte, no matter which handle is used: it is `busy` while one of its partitions
+  is attached for writing, and vice versa
+
+**Leases** publish data. The receiver of a lease can rely on unchanging
+contents. The storage remains with its owner, who can write again after the last
+handle to the lease (clones and partitions included) is dropped. See
+[DESIGN.md](DESIGN.md#leases-publishing-read-only-data).
 
 On Linux, the bundled runtime backs every block with an unlinked temporary
 file. `attach` calls `mmap(MAP_FIXED | MAP_SHARED)` on that file into a free,
@@ -103,6 +114,9 @@ The examples build on each other:
 | 2 | [`pub-sub`](pub-sub) | a publisher/subscriber component built *on top of* the primitives: blocks travel over `stream<memory-block>` to several subscribers (zero copy fan-out) |
 | 3 | [`examples/complex`](examples/complex) | structured data: a `list<string>` built mostly in place with [flat data types](https://github.com/cpetig/flat-types-rust), read by two subscribers without any copy after construction |
 | 4 | [`examples/partition`](examples/partition/src/main.rs) | the partition and rights rules, one checked step at a time (overlap, read-only, `busy`, nesting, lifetime) |
+| 5 | [`examples/typed`](examples/typed) | ordinary WIT with lists, strings and records, passed in shared memory by [generated code](#generating-code-the-shared_memory-option) |
+| 6 | [`examples/pool`](examples/pool/src/main.rs) | a publisher recycling its buffers: leases, waiting for subscribers, forwarding existing data |
+| 7 | [`examples/bench`](examples/bench) | attaching, reading and the copying ABI compared (`make bench`) |
 
 Example 2 makes the point that the host only provides the mechanism. The
 policy (pooling buffers, fanning out to subscribers) lives in an ordinary,
@@ -118,6 +132,70 @@ Supporting pieces:
 | [`pub-sub/wasi-clocks/`](pub-sub/wasi-clocks) | Rust bindings for importing `wasi:clocks` 0.3 |
 | `wit-bindgen/` | submodule: fork of wit-bindgen (WASI 0.3 support, plus the native build option) |
 | `flat-types-rust/` | submodule: the flat data types used by example 3 |
+
+## Generating code: the `shared_memory` option
+
+The wit-bindgen fork can do the attaching, writing and reading of flat data
+for you (Rust only). The WIT doesn't mention shared memory:
+
+```wit
+summarize: func(readings: list<reading>, threshold: f32) -> result<list<string>, string>;
+```
+
+```rust
+wit_bindgen::generate!({
+    path: "../wit",
+    world: "app",
+    // "all", an interface, or a single function ("test:typed/analysis#summarize")
+    shared_memory: ["test:typed/analysis"],
+});
+
+let readings: Block<List<Reading>> = Buffer::new(4096).fill(|mut w| { /* write in place */ })?;
+// lend memory for the result
+let mut buffer = Buffer::new(1024);
+let summary = summarize(&readings, 5.0, &mut buffer)?;
+summary.read(|view| /* read in place */)?;
+// the buffer can be used again once the result is gone
+drop(summary);
+let next = summarize(&readings, 25.0, &mut buffer)?;
+```
+
+The callee gets an `Input` for each such parameter and an `Output` for the result:
+
+```rust
+fn summarize(readings: Input<'_, List<Reading>>, threshold: f32, result: Output<'_, Summary>)
+    -> Result<Reply<Summary>, CallError>
+{
+    let readings = readings.view(); // attaches or copies, nothing happens before
+    result.fill(|w| { /* write in place */ })
+}
+```
+
+- `result.fill` writes to the buffer of the caller. If this is too small it
+  calls the closure again with a larger block, which the caller gets instead.
+- `Ok(block.into())` returns any other `Block`, without copying it.
+- `Ok(result.overflow(size))` only tells the required size.
+- `readings.to_block()` keeps an argument after the call, or passes it on. The
+  buffer of the caller is `busy` as long as this block exists.
+
+`buffer.released().await` waits until this is over. The generated code
+attaches or copies the data, whatever the host expects to be faster
+([measurements](DESIGN.md#strict-or-permanent-mappings)). The linear memory only grows
+until there is room for all simultaneous attachments, or not at all if you donate
+enough with `add-storage` before.
+
+- Parameters and results without a list or string are passed as usual.
+- The WIT dependencies need the package `test:shm`, and the crate `wasm-shm`
+  is the runtime part of the generated code.
+- The option changes the type of the component, so **both sides have to
+  select the same functions**. Composing fails otherwise.
+- Not implemented, reported as an error: `tuple`, `variant`, `enum`, `flags`,
+  `map` and fixed-length lists inside of shared data, constructors, and
+  functions directly inside of a world. Handles, streams and futures inside of
+  shared data need support by the host.
+
+DESIGN.md has the [details and the open points](DESIGN.md#draft-a-shared-memory-canonical-option)
+of turning this into a canonical option.
 
 ## Related work
 
@@ -159,7 +237,9 @@ submodules (`git submodule update --init --recursive`).
 make run-minimal     # prints "... = 3"
 make run-pub-sub     # two subscribers receive values, one per second
 make run-complex     # two subscribers print "hello one" ... "hello ten"
+make run-pool        # recycling buffers, waiting for subscribers
 make run-partition   # prints one "ok:" line per checked rule
+make run-typed       # generated code for lists and records, one "ok:" line per check
 ```
 
 `make` builds everything. Each step on its own:
@@ -204,20 +284,20 @@ for the shared libraries, while running a binary directly needs
 This is a proof of concept. **Don't use the runtime in production.**
 
 - Both implementations enforce rights, write-exclusive/read-shared attachment
-  (`busy`) and the partition rules. Only the in-process implementation of the
-  native build tracks valid and consumed bytes: on wasm, `attach` always
-  reports the full block size and the `consumed` count of `detach` is
-  ignored. The runtime also relies on wasmtime internals to find a guest's
-  linear memory.
-- A parent block can still be attached as a whole while its partitions are
-  handed out, so attach exclusion doesn't yet apply between a parent and its
-  partitions (TODO: lock handed-out ranges in the parent).
+  (`busy`), leases and the partition rules, and track valid bytes. Only the
+  in-process implementation of the native build also tracks consumed bytes.
+  The runtime relies on wasmtime internals to find a guest's linear memory.
+- `runtime --detach=keep` leaves blocks accessible after `detach`. This is much
+  faster, but only correct components are kept from interfering with each other
+  ([details](DESIGN.md#strict-or-permanent-mappings)). With make:
+  `make run-typed DETACH=--detach=keep`.
 - On wasm, a partition that doesn't start or end on a page boundary also
   makes the neighboring bytes in those pages visible to whoever attaches it.
 - Mapping replaces the pages of the donated region. Whatever the guest stored
   there before is hidden while a block is attached, which is why storage must
   be dedicated to attachments.
 - `create-local` is only implemented in the native build.
+- `examples/typed` and `examples/bench` are only built for wasm so far.
 - `publish` doesn't wait for slow subscribers: a write that can't complete
   immediately is dropped. Blocking attachments are a planned extension.
 - The checked-in bindings under `pub-sub/rust-client/src` and

@@ -1,4 +1,4 @@
-use std::{collections::HashMap, ffi::c_void};
+use std::collections::HashMap;
 
 use wasmtime::{
     component::{Component, Linker},
@@ -22,9 +22,27 @@ fn page_size() -> u64 {
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
 }
 
+/// a locked byte range of a storage: an attachment or a lease
+struct RangeLock {
+    id: u64,
+    start: u64,
+    end: u64,
+    write: bool,
+}
+
+#[derive(Default)]
+struct Locks {
+    next_id: u64,
+    ranges: Vec<RangeLock>,
+}
+
 /// the unlinked temp file backing a block and all of its partitions
 pub struct Storage {
     file: i32,
+    /// write is exclusive, read is shared: for each byte, independent of the handle used
+    locks: std::sync::Mutex<Locks>,
+    /// something was unlocked, or a partition is gone
+    released: tokio::sync::Notify,
 }
 
 impl Storage {
@@ -37,7 +55,40 @@ impl Storage {
         unsafe { libc::unlink(&name as *const c_char) };
         unsafe { libc::lseek64(file, (size as i64) - 1, libc::SEEK_SET) };
         unsafe { libc::write(file, (&0u8 as *const u8).cast(), 1) };
-        Storage { file }
+        Storage {
+            file,
+            locks: Default::default(),
+            released: Default::default(),
+        }
+    }
+
+    /// `None` if a part of the range is locked in a conflicting way
+    fn lock(&self, start: u64, size: u32, write: bool) -> Option<u64> {
+        let end = start + size as u64;
+        let mut locks = self.locks.lock().unwrap();
+        if (locks.ranges.iter()).any(|l| l.start < end && start < l.end && (write || l.write)) {
+            return None;
+        }
+        let id = locks.next_id;
+        locks.next_id += 1;
+        locks.ranges.push(RangeLock {
+            id,
+            start,
+            end,
+            write,
+        });
+        Some(id)
+    }
+
+    fn unlock(&self, id: u64) {
+        self.locks.lock().unwrap().ranges.retain(|l| l.id != id);
+        self.released.notify_waiters();
+    }
+
+    fn is_locked(&self, start: u64, size: u32) -> bool {
+        let end = start + size as u64;
+        let locks = self.locks.lock().unwrap();
+        locks.ranges.iter().any(|l| l.start < end && start < l.end)
     }
 }
 
@@ -47,19 +98,31 @@ impl Drop for Storage {
     }
 }
 
-/// a block or partition, shared by all clones (rights and attach state are per block)
+enum Kind {
+    Root,
+    /// keeps the parent (and thus the registry) alive, remembers our range
+    Partition {
+        parent: std::sync::Arc<MyMemoryInner>,
+        start: u32,
+    },
+    /// holds a read lock, keeps the parent (perhaps a lease, too) alive
+    Lease {
+        _parent: std::sync::Arc<MyMemoryInner>,
+        lock: u64,
+    },
+}
+
+/// a block, partition or lease, shared by all clones
 pub struct MyMemoryInner {
     storage: std::sync::Arc<Storage>,
     /// position of this block inside of the file
     offset: u64,
     size: u32,
-    /// false for read-only partitions (and clones of them)
+    /// number of bytes with contents, see `detach`
+    valid: std::sync::atomic::AtomicU32,
+    /// false for read-only partitions and leases (and clones of them)
     writable: bool,
-    /// attach exclusion: -1 = write attached, n >= 0: number of read attachments
-    busy: std::sync::Mutex<i32>,
-    /// partitions: keeps the parent (and thus the registry) alive, remembers our range
-    parent: Option<std::sync::Arc<MyMemoryInner>>,
-    start: u32,
+    kind: Kind,
     /// ranges (start, size) of the live partitions of this block
     partitions: std::sync::Mutex<Vec<(u32, u32)>>,
 }
@@ -70,10 +133,9 @@ impl MyMemoryInner {
             storage: std::sync::Arc::new(Storage::new(size)),
             offset: 0,
             size,
+            valid: 0.into(),
             writable: true,
-            busy: std::sync::Mutex::new(0),
-            parent: None,
-            start: 0,
+            kind: Kind::Root,
             partitions: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -86,29 +148,33 @@ impl MyMemoryInner {
 
 impl Drop for MyMemoryInner {
     fn drop(&mut self) {
-        // last handle of a partition is gone: its range is free again
-        if let Some(parent) = &self.parent {
-            let mut list = parent.partitions.lock().unwrap();
-            if let Some(pos) = list
-                .iter()
-                .position(|&(s, n)| s == self.start && n == self.size)
-            {
-                list.swap_remove(pos);
+        match &self.kind {
+            Kind::Root => {}
+            // last handle of a partition is gone: its range is free again
+            Kind::Partition { parent, start } => {
+                let mut list = parent.partitions.lock().unwrap();
+                if let Some(pos) = list.iter().position(|&r| r == (*start, self.size)) {
+                    list.swap_remove(pos);
+                }
+                drop(list);
+                self.storage.released.notify_waiters();
             }
+            // the owner can write again
+            Kind::Lease { lock, .. } => self.storage.unlock(*lock),
         }
     }
 }
 
 /// one attachment of a handle
 struct Attached {
-    /// where the file is mapped (page aligned) and how much
-    map_addr: *mut c_void,
-    map_len: usize,
     /// the donated storage it was taken from
     linear: MemoryId,
     region: usize,
     /// offset of the mapping inside of that region
     region_off: u32,
+    /// the range of the storage locked by this attachment
+    lock: u64,
+    write: bool,
 }
 
 #[derive(Clone)]
@@ -123,23 +189,37 @@ unsafe impl Sync for MyMemory {}
 
 pub struct MyAddress;
 
+/// a mapped piece of the donated storage
+struct Piece {
+    /// position inside of the region and size, both page aligned (on the host)
+    off: u32,
+    len: u32,
+    /// what is mapped there
+    storage: std::sync::Weak<Storage>,
+    file_off: u64,
+    write: bool,
+    /// false: kept for the next `attach`
+    attached: bool,
+    last_use: u64,
+}
+
 /// storage donated by add-storage, handed out in page aligned pieces
 struct Mapping {
     addr: u32,
     size: u32,
-    /// pieces in use: (offset inside of the region, length)
-    used: Vec<(u32, u32)>,
+    /// pieces in use
+    used: Vec<Piece>,
 }
 
 impl Mapping {
     /// find room for `len` bytes (a multiple of the page size) at a page boundary of the
     /// guest's address space, `linear` is the host address of the linear memory
-    fn allocate(&mut self, linear: *mut u8, len: u32) -> Option<u32> {
+    fn find_room(&self, linear: *mut u8, len: u32) -> Option<u32> {
         let pagesize = page_size();
         let base = linear as u64 + self.addr as u64;
         let first = (base.next_multiple_of(pagesize) - base) as u32;
         let mut candidate = first;
-        let mut used = self.used.clone();
+        let mut used: Vec<_> = self.used.iter().map(|p| (p.off, p.len)).collect();
         used.sort();
         for (s, n) in used {
             if candidate as u64 + len as u64 <= s as u64 {
@@ -147,11 +227,134 @@ impl Mapping {
             }
             candidate = candidate.max(s + n);
         }
-        if candidate as u64 + len as u64 <= self.size as u64 {
-            self.used.push((candidate, len));
-            Some(candidate)
+        (candidate as u64 + len as u64 <= self.size as u64).then_some(candidate)
+    }
+
+    /// Remove the mapping of a piece: put zero filled anonymous memory there instead of leaving
+    /// a hole (munmap) in the guest's linear memory
+    fn unmap(&mut self, linear: *mut u8, index: usize) {
+        let piece = self.used.swap_remove(index);
+        let res = unsafe {
+            libc::mmap(
+                linear
+                    .byte_add(self.addr as usize + piece.off as usize)
+                    .cast(),
+                piece.len as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_FIXED | libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert!(res != libc::MAP_FAILED);
+    }
+}
+
+impl Buffers {
+    /// Map a part of the file (page aligned) into one of the donated regions, or use a mapping
+    /// which is still there. Returns region, offset of the piece and address in linear memory.
+    fn map(
+        &mut self,
+        linear: MemoryId,
+        storage: &std::sync::Arc<Storage>,
+        file_off: u64,
+        len: u32,
+        write: bool,
+    ) -> Result<(usize, u32, u32), test::shm::exchange::Error> {
+        use test::shm::exchange::Error;
+        self.uses += 1;
+        let base = linear.0.cast::<u8>().cast_mut();
+        let regions = self.regions.get_mut(&linear).ok_or(Error::NoStorage)?;
+        for (index, region) in regions.iter_mut().enumerate() {
+            let idle = region.used.iter_mut().find(|p| {
+                !p.attached
+                    && std::ptr::eq(p.storage.as_ptr(), std::sync::Arc::as_ptr(storage))
+                    && p.file_off <= file_off
+                    && file_off + len as u64 <= p.file_off + p.len as u64
+                    && (p.write || !write)
+            });
+            if let Some(piece) = idle {
+                piece.attached = true;
+                piece.last_use = self.uses;
+                let addr = region.addr + piece.off + (file_off - piece.file_off) as u32;
+                return Ok((index, piece.off, addr));
+            }
+        }
+        let (index, off) = loop {
+            let room = (regions.iter().enumerate())
+                .find_map(|(index, region)| Some((index, region.find_room(base, len)?)));
+            if let Some(room) = room {
+                break room;
+            }
+            // remove the oldest unused mapping
+            let oldest = (regions.iter().enumerate())
+                .flat_map(|(r, region)| region.used.iter().enumerate().map(move |(i, p)| (r, i, p)))
+                .filter(|(_, _, p)| !p.attached)
+                .min_by_key(|(_, _, p)| p.last_use)
+                .map(|(r, i, _)| (r, i));
+            let (r, i) = oldest.ok_or(Error::NoStorage)?;
+            regions[r].unmap(base, i);
+        };
+        let region = &mut regions[index];
+        let prot = if write {
+            libc::PROT_READ | libc::PROT_WRITE
         } else {
-            None
+            libc::PROT_READ
+        };
+        let target = unsafe { base.byte_add(region.addr as usize + off as usize) };
+        let addr = unsafe {
+            libc::mmap(
+                target.cast(),
+                len as usize,
+                prot,
+                libc::MAP_SHARED | libc::MAP_FIXED,
+                storage.file,
+                file_off as i64,
+            )
+        };
+        if addr != target.cast() {
+            return Err(Error::Internal);
+        }
+        region.used.push(Piece {
+            off,
+            len,
+            storage: std::sync::Arc::downgrade(storage),
+            file_off,
+            write,
+            attached: true,
+            last_use: self.uses,
+        });
+        Ok((index, off, region.addr + off))
+    }
+
+    fn detach(&mut self, att: &Attached) {
+        let keep = match &mut self.mode {
+            DetachMode::Strict => false,
+            DetachMode::Keep => true,
+            DetachMode::Alternate(keep) => {
+                *keep = !*keep;
+                *keep
+            }
+        };
+        let region = &mut self.regions.get_mut(&att.linear).unwrap()[att.region];
+        let index = (region.used.iter().position(|p| p.off == att.region_off)).unwrap();
+        if keep {
+            region.used[index].attached = false;
+        } else {
+            region.unmap(att.linear.0.cast::<u8>().cast_mut(), index);
+        }
+    }
+
+    /// free the memory of blocks which don't exist any longer
+    fn remove_stale(&mut self) {
+        for (linear, regions) in self.regions.iter_mut() {
+            for region in regions.iter_mut() {
+                for i in (0..region.used.len()).rev() {
+                    if region.used[i].storage.strong_count() == 0 {
+                        region.unmap(linear.0.cast::<u8>().cast_mut(), i);
+                    }
+                }
+            }
         }
     }
 }
@@ -162,23 +365,46 @@ struct MemoryId(*const ());
 unsafe impl Send for MemoryId {}
 
 trait GetBuffers {
-    fn get_buffers(&mut self) -> &mut HashMap<MemoryId, Vec<Mapping>>;
+    fn get_buffers(&mut self) -> &mut Buffers;
+}
+
+/// What happens to the mapping at `detach`. Guests can't tell the difference (except for the
+/// speed) as long as they don't access memory which isn't attached.
+#[derive(Copy, Clone, PartialEq)]
+enum DetachMode {
+    /// remove it, a guest can't access the block any longer
+    Strict,
+    /// keep it for the next `attach`, only the locks prevent conflicts
+    Keep,
+    /// switch between the two each time
+    Alternate(bool),
+}
+
+/// The mappings of all guests
+struct Buffers {
+    regions: HashMap<MemoryId, Vec<Mapping>>,
+    mode: DetachMode,
+    uses: u64,
 }
 
 struct HostState {
     ctx: WasiCtx,
     table: ResourceTable,
-    buffers: HashMap<MemoryId, Vec<Mapping>>,
+    buffers: Buffers,
 }
 
-impl Default for HostState {
-    fn default() -> Self {
+impl HostState {
+    fn new(mode: DetachMode) -> Self {
         let mut builder = WasiCtxBuilder::new();
         builder.inherit_stdio();
         Self {
             ctx: builder.build(),
             table: Default::default(),
-            buffers: HashMap::new(),
+            buffers: Buffers {
+                regions: HashMap::new(),
+                mode,
+                uses: 0,
+            },
         }
     }
 }
@@ -199,7 +425,7 @@ impl IoView for HostState {
 }
 
 impl GetBuffers for HostState {
-    fn get_buffers(&mut self) -> &mut HashMap<MemoryId, Vec<Mapping>> {
+    fn get_buffers(&mut self) -> &mut Buffers {
         &mut self.buffers
     }
 }
@@ -209,13 +435,15 @@ struct SendMemory<T>(*mut T);
 unsafe impl<T> Send for SendMemory<T> {}
 
 mod myshm {
-    use std::collections::HashMap;
+    use std::sync::atomic::Ordering;
 
-    use crate::{page_size, Attached, GetBuffers, MemoryId, MyMemoryInner};
+    use crate::{page_size, Attached, Buffers, DetachMode, GetBuffers, Kind, MemoryId, MyMemoryInner};
 
-    use super::test::shm::exchange::{AttachOptions, Bytes, Error, MemoryArea};
-    use super::{Mapping, MyAddress, MyMemory, SendMemory};
-    use wasmtime::component::Lower;
+    use super::test::shm::exchange::{AttachOptions, BlockLayout, Bytes, Error, MemoryArea};
+    use super::{MyAddress, MyMemory, SendMemory};
+    use std::future::Future;
+    use std::pin::Pin;
+    use wasmtime::component::{Accessor, Lower};
     use wasmtime::{
         component::{
             __internal::{
@@ -280,6 +508,14 @@ mod myshm {
         linear: SendMemory<u8>,
     }
 
+    /// the host writes to (or maps at) this area, so it has to be inside of the linear memory
+    fn check_bounds(cx: &mut LiftContext<'_>, addr: u32, size: u32) -> wasmtime::Result<()> {
+        if addr as u64 + size as u64 > cx.memory().len() as u64 {
+            wasmtime::bail!("memory-area exceeds the linear memory");
+        }
+        Ok(())
+    }
+
     #[derive(Copy, Clone)]
     struct AreaLower {
         addr: wasmtime::ValRaw,
@@ -307,6 +543,7 @@ mod myshm {
             let linear = cx.memory().as_ptr().cast_mut();
             let addr = u32::linear_lift_from_flat(cx, InterfaceType::U32, &src.addr)?;
             let size = u32::linear_lift_from_flat(cx, InterfaceType::U32, &src.size)?;
+            check_bounds(cx, addr, size)?;
             Ok(WrappedArea {
                 addr,
                 size,
@@ -322,6 +559,7 @@ mod myshm {
             let linear = cx.memory().as_ptr().cast_mut();
             let addr = u32::linear_lift_from_memory(cx, InterfaceType::U32, &bytes[0..4])?;
             let size = u32::linear_lift_from_memory(cx, InterfaceType::U32, &bytes[4..8])?;
+            check_bounds(cx, addr, size)?;
             Ok(WrappedArea {
                 addr,
                 size,
@@ -365,39 +603,13 @@ mod myshm {
         })?,))
     }
 
-    /// undo one attachment: restore anonymous memory, free the storage, release the exclusion
-    fn release(buffers: &mut HashMap<MemoryId, Vec<Mapping>>, inner: &MyMemoryInner, att: Attached) {
-        // restore a zero filled anonymous mapping instead of leaving a hole (munmap) in the
-        // guest's linear memory
-        let res = unsafe {
-            libc::mmap(
-                att.map_addr,
-                att.map_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_FIXED | libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        assert!(res != libc::MAP_FAILED);
-        if let Some(region) = buffers
-            .get_mut(&att.linear)
-            .and_then(|l| l.get_mut(att.region))
-        {
-            if let Some(pos) = region
-                .used
-                .iter()
-                .position(|&u| u == (att.region_off, att.map_len as u32))
-            {
-                region.used.swap_remove(pos);
-            }
+    /// undo one attachment
+    fn release(buffers: &mut Buffers, inner: &MyMemoryInner, att: Attached, valid: u32) {
+        buffers.detach(&att);
+        if att.write {
+            inner.valid.store(valid.min(inner.size), Ordering::Relaxed);
         }
-        let mut busy = inner.busy.lock().unwrap();
-        if *busy < 0 {
-            *busy = 0;
-        } else {
-            *busy -= 1;
-        }
+        inner.storage.unlock(att.lock);
     }
 
     fn dtor<T: WasiView + IoView + GetBuffers>(
@@ -410,8 +622,10 @@ mod myshm {
         // a dropped handle detaches what it still has attached
         let pending: Vec<Attached> = obj.attached.lock().unwrap().drain(..).collect();
         for att in pending {
-            release(view.get_buffers(), &obj.inner, att);
+            release(view.get_buffers(), &obj.inner, att, 0);
         }
+        drop(obj);
+        view.get_buffers().remove_stale();
         Ok(())
     }
 
@@ -441,70 +655,51 @@ mod myshm {
         let file_off = inner.offset - interior;
 
         // rw is exclusive, ro is shared
-        let mut busy = inner.busy.lock().unwrap();
-        if *busy < 0 || (write && *busy != 0) {
+        let Some(lock) = inner.storage.lock(inner.offset, inner.size, write) else {
             return Ok((Err(Error::Busy),));
-        }
+        };
         let linear_id = MemoryId(linear.0.cast());
-        // pick room in one of the donated regions of this memory
-        let found = view.get_buffers().get_mut(&linear_id).and_then(|l| {
-            l.iter_mut().enumerate().find_map(|(idx, region)| {
-                let off = region.allocate(linear.0, map_len as u32)?;
-                Some((idx, off, region.addr))
-            })
-        });
-        let Some((region, region_off, region_addr)) = found else {
-            return Ok((Err(Error::NoStorage),));
+        let mapped = (view.get_buffers()).map(
+            linear_id,
+            &inner.storage,
+            file_off,
+            map_len as u32,
+            write,
+        );
+        let (region, region_off, addr) = match mapped {
+            Ok(mapped) => mapped,
+            Err(e) => {
+                inner.storage.unlock(lock);
+                return Ok((Err(e),));
+            }
         };
-        let target = unsafe { linear.0.byte_add(region_addr as usize + region_off as usize) };
-        let prot = if write {
-            libc::PROT_READ | libc::PROT_WRITE
-        } else {
-            libc::PROT_READ
-        };
-        let addr = unsafe {
-            libc::mmap(
-                target.cast(),
-                map_len as usize,
-                prot,
-                libc::MAP_SHARED | libc::MAP_FIXED,
-                inner.storage.file,
-                file_off as i64,
-            )
-        };
-        let att = Attached {
-            map_addr: target.cast(),
-            map_len: map_len as usize,
+        obj.attached.lock().unwrap().push(Attached {
             linear: linear_id,
             region,
             region_off,
-        };
-        if addr == libc::MAP_FAILED || addr != target.cast() {
-            // only give the room back, nothing got mapped (busy is untouched)
-            let region = &mut view.get_buffers().get_mut(&linear_id).unwrap()[att.region];
-            region.used.retain(|&u| u != (att.region_off, att.map_len as u32));
-            return Ok((Err(Error::Internal),));
-        }
-        *busy = if write { -1 } else { *busy + 1 };
-        drop(busy);
-        let linear_addr = region_addr + region_off + interior as u32;
-        obj.attached.lock().unwrap().push(att);
+            lock,
+            write,
+        });
         Ok((Ok(WrappedArea {
-            addr: linear_addr,
-            size: inner.size,
+            addr: addr + interior as u32,
+            size: if write {
+                inner.size
+            } else {
+                inner.valid.load(Ordering::Relaxed)
+            },
             linear,
         }),))
     }
 
     fn detach<T: WasiView + IoView + GetBuffers>(
         mut ctx: StoreContextMut<'_, T>,
-        (objid, _consumed): (Resource<MyMemory>, u32),
+        (objid, consumed): (Resource<MyMemory>, u32),
     ) -> wasmtime::Result<()> {
         let view = ctx.data_mut();
         let obj = view.table().get(&objid).unwrap().clone();
         let att = obj.attached.lock().unwrap().pop();
         if let Some(att) = att {
-            release(view.get_buffers(), &obj.inner, att);
+            release(view.get_buffers(), &obj.inner, att, consumed);
         }
         Ok(())
     }
@@ -545,6 +740,7 @@ mod myshm {
             used: Vec::new(),
         };
         buffers
+            .regions
             .entry(MemoryId(area.linear.0.cast()))
             .or_default()
             .push(mapping);
@@ -572,16 +768,16 @@ mod myshm {
         }
         list.push((start, size));
         drop(list);
-        // TODO: lock the range in the parent (see shm.wit), for now the parent can
-        // still attach all of its bytes independent of the partitions
         let inner = MyMemoryInner {
             storage: std::sync::Arc::clone(&parent.storage),
             offset: parent.offset + start as u64,
             size,
+            valid: (parent.valid.load(Ordering::Relaxed))
+                .saturating_sub(start)
+                .min(size)
+                .into(),
             writable: write,
-            busy: std::sync::Mutex::new(0),
-            start,
-            parent: Some(parent),
+            kind: Kind::Partition { parent, start },
             partitions: std::sync::Mutex::new(Vec::new()),
         };
         let res = view.table().push(MyMemory {
@@ -589,6 +785,116 @@ mod myshm {
             attached: Default::default(),
         })?;
         Ok((Ok(res),))
+    }
+
+    fn lease<T: WasiView + IoView>(
+        mut ctx: StoreContextMut<'_, T>,
+        (objid,): (Resource<MyMemory>,),
+    ) -> wasmtime::Result<(Result<Resource<MyMemory>, Error>,)> {
+        let view = ctx.data_mut();
+        let parent = std::sync::Arc::clone(&view.table().get(&objid).unwrap().inner);
+        let size = parent.valid.load(Ordering::Relaxed);
+        // nobody can write to this range from here on
+        let Some(lock) = parent.storage.lock(parent.offset, size.max(1), false) else {
+            return Ok((Err(Error::Busy),));
+        };
+        if size == 0 {
+            parent.storage.unlock(lock);
+            return Ok((Err(Error::Empty),));
+        }
+        let inner = MyMemoryInner {
+            storage: std::sync::Arc::clone(&parent.storage),
+            offset: parent.offset,
+            size,
+            valid: size.into(),
+            writable: false,
+            kind: Kind::Lease {
+                _parent: parent,
+                lock,
+            },
+            partitions: std::sync::Mutex::new(Vec::new()),
+        };
+        let res = view.table().push(MyMemory {
+            inner: std::sync::Arc::new(inner),
+            attached: Default::default(),
+        })?;
+        Ok((Ok(res),))
+    }
+
+    fn released<T: WasiView + IoView>(
+        accessor: &Accessor<T>,
+        (objid,): (Resource<MyMemory>,),
+    ) -> Pin<Box<dyn Future<Output = wasmtime::Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            let inner = accessor.with(|mut access| {
+                let table = access.data_mut().table();
+                table.get(&objid).map(|m| std::sync::Arc::clone(&m.inner))
+            })?;
+            loop {
+                // before the check, so that nothing gets missed
+                let changed = inner.storage.released.notified();
+                if inner.partitions.lock().unwrap().is_empty()
+                    && !inner.storage.is_locked(inner.offset, inner.size)
+                {
+                    return Ok(());
+                }
+                changed.await;
+            }
+        })
+    }
+
+    fn layout<T: WasiView + IoView + GetBuffers>(
+        mut ctx: StoreContextMut<'_, T>,
+        (objid,): (Resource<MyMemory>,),
+    ) -> wasmtime::Result<(BlockLayout,)> {
+        /// up to this size changing the mapping takes longer than copying, see DESIGN.md
+        const COPY_LIMIT: u32 = 65536;
+        let keep = ctx.data_mut().get_buffers().mode != DetachMode::Strict;
+        let inner = &ctx.data_mut().table().get(&objid).unwrap().inner;
+        let valid = inner.valid.load(Ordering::Relaxed);
+        Ok((BlockLayout {
+            size: inner.size,
+            valid,
+            prefer_attach: keep || valid > COPY_LIMIT,
+            // start of the file: 8, otherwise the lowest bit of the offset
+            alignment: 1 << inner.offset.trailing_zeros().min(3),
+        },))
+    }
+
+    fn read<T: WasiView + IoView>(
+        mut ctx: StoreContextMut<'_, T>,
+        (objid, dest): (Resource<MyMemory>, WrappedArea),
+    ) -> wasmtime::Result<(Result<(), Error>,)> {
+        let inner = std::sync::Arc::clone(&ctx.data_mut().table().get(&objid).unwrap().inner);
+        let valid = inner.valid.load(Ordering::Relaxed);
+        if dest.size < valid {
+            return Ok((Err(Error::WrongSize),));
+        }
+        let Some(lock) = inner.storage.lock(inner.offset, inner.size, false) else {
+            return Ok((Err(Error::Busy),));
+        };
+        // Linux: coherent with the shared mappings of the file.
+        // The area is inside of the linear memory, see `check_bounds`
+        let mut done = 0usize;
+        while done < valid as usize {
+            let count = unsafe {
+                libc::pread(
+                    inner.storage.file,
+                    dest.linear.0.add(dest.addr as usize + done).cast(),
+                    valid as usize - done,
+                    (inner.offset + done as u64) as i64,
+                )
+            };
+            if count <= 0 {
+                break;
+            }
+            done += count as usize;
+        }
+        inner.storage.unlock(lock);
+        if done < valid as usize {
+            return Ok((Err(Error::Internal),));
+        }
+        Ok((Ok(()),))
     }
 
     fn create_local<T: WasiView>(
@@ -632,6 +938,10 @@ mod myshm {
         shm.func_wrap("[method]memory-block.minimum-size", minimum_size::<T>)?;
         shm.func_wrap("[method]memory-block.clone", mem_clone::<T>)?;
         shm.func_wrap("[method]memory-block.create-partition", create_partition::<T>)?;
+        shm.func_wrap("[method]memory-block.lease", lease::<T>)?;
+        shm.func_wrap_concurrent("[method]memory-block.released", released::<T>)?;
+        shm.func_wrap("[method]memory-block.layout", layout::<T>)?;
+        shm.func_wrap("[method]memory-block.read", read::<T>)?;
         shm.func_wrap("[static]memory-block.optimum-size", optimum_size::<T>)?;
         shm.func_wrap("[static]memory-block.add-storage", add_storage::<T>)?;
         shm.func_wrap("[static]memory-block.create-local", create_local::<T>)?;
@@ -648,12 +958,19 @@ fn main() -> anyhow::Result<()> {
             .wasm_component_model_async(true);
 
         let engine = Engine::new(&config)?;
-        let mut store = Store::new(&engine, HostState::default());
-
         // the composed component to run, see README
-        let wasm_module_path = std::env::args()
-            .nth(1)
-            .unwrap_or_else(|| "combined.wasm".into());
+        let mut wasm_module_path = "combined.wasm".to_string();
+        let mut mode = DetachMode::Strict;
+        for arg in std::env::args().skip(1) {
+            match arg.as_str() {
+                "--detach=strict" => mode = DetachMode::Strict,
+                "--detach=keep" => mode = DetachMode::Keep,
+                "--detach=alternate" => mode = DetachMode::Alternate(false),
+                option if option.starts_with("--") => anyhow::bail!("unknown option {option}"),
+                _ => wasm_module_path = arg,
+            }
+        }
+        let mut store = Store::new(&engine, HostState::new(mode));
         let component = Component::from_file(&engine, &wasm_module_path)
             .map_err(|e| e.context(format!("loading {wasm_module_path}")))?;
 

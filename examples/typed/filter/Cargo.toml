@@ -1,0 +1,17 @@
+[package]
+name = "typed-filter"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+wasm-shm = { workspace = true }
+wit-bindgen = { workspace = true }
+
+[lib]
+# wasm-tools compose needs a file name in kebab case
+name = "filter"
+crate-type = ["cdylib"]
+
+[features]
+default = ["canonical"]
+canonical = ["wasm-shm/canonical", "wit-bindgen/canonical"]

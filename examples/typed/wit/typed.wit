@@ -1,0 +1,40 @@
+// An ordinary interface, nothing in here mentions shared memory. The `shared_memory` option of
+// wit-bindgen turns the lists and strings into memory blocks (see README).
+package test:typed;
+
+interface analysis {
+    record reading {
+        id: u32,
+        name: string,
+        samples: list<f32>,
+        comment: option<string>,
+    }
+
+    /// describe all readings with an average of at least `threshold`
+    summarize: func(readings: list<reading>, threshold: f32) -> result<list<string>, string>;
+
+    /// only the parameter needs shared memory
+    count: func(readings: list<reading>) -> u32;
+
+    /// nothing to share, this function remains unchanged
+    version: func() -> u32;
+
+    /// only the result needs shared memory
+    ramp: async func(count: u32, step: f32) -> list<f32>;
+
+    resource accumulator {
+        constructor();
+        add: func(samples: list<f32>);
+        samples: func() -> list<f32>;
+        /// the argument of the last `add`, empty before
+        latest: func() -> list<f32>;
+    }
+}
+
+world filter {
+    export analysis;
+}
+
+world app {
+    import analysis;
+}

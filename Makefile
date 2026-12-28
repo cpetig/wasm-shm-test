@@ -2,12 +2,15 @@
 # `make native` builds the optional symmetric ABI variant
 
 RUNTIME := runtime/target/debug/runtime
+# what the host does at detach: --detach=strict (default), keep or alternate, see DESIGN.md
+DETACH :=
 EX := examples/target/wasm32-wasip3/debug
+EXR := examples/target/wasm32-wasip3/release
 NATIVE := --no-default-features -F symmetric
 
-.PHONY: all runtime minimal pub-sub complex partition run-minimal run-pub-sub run-complex run-partition native run-native clean
+.PHONY: all runtime minimal pub-sub complex partition pool typed run-minimal run-pub-sub run-complex run-partition run-pool run-typed bench native run-native clean
 
-all: runtime minimal pub-sub complex partition
+all: runtime minimal pub-sub complex partition pool typed
 
 runtime:
 	cd runtime && cargo build
@@ -26,27 +29,54 @@ complex: pub-sub
 partition:
 	cd examples && cargo build --target wasm32-wasip3 -p partition
 
+# a publisher recycling its buffers, composed with the pub-sub component
+# (validation is skipped: it exports async wasi:cli/run)
+pool: pub-sub
+	cd examples && cargo build --target wasm32-wasip3 -p pool
+	wasm-tools compose --skip-validation -o $(EX)/pool-composed.wasm $(EX)/pool.wasm -d pub-sub/target/wasm32-wasip3/debug/pub-sub.wasm
+
+# lists and records in shared memory, using the shared_memory option of wit-bindgen
+# (validation is skipped: main exports async wasi:cli/run)
+typed:
+	cd examples && cargo build --target wasm32-wasip3 -p typed-main -p typed-filter
+	wasm-tools compose --skip-validation -o $(EX)/typed.wasm $(EX)/typed-main.wasm -d $(EX)/filter.wasm
+
 run-minimal: runtime minimal
-	$(RUNTIME) $(EX)/minimal.wasm
+	$(RUNTIME) $(DETACH) $(EX)/minimal.wasm
 
 run-pub-sub: runtime pub-sub
-	$(RUNTIME) pub-sub/target/wasm32-wasip3/debug/combined.wasm
+	$(RUNTIME) $(DETACH) pub-sub/target/wasm32-wasip3/debug/combined.wasm
 
 run-complex: runtime complex
-	$(RUNTIME) $(EX)/complex.wasm
+	$(RUNTIME) $(DETACH) $(EX)/complex.wasm
 
 run-partition: runtime partition
-	$(RUNTIME) $(EX)/partition.wasm
+	$(RUNTIME) $(DETACH) $(EX)/partition.wasm
+
+run-pool: runtime pool
+	$(RUNTIME) $(DETACH) $(EX)/pool-composed.wasm
+
+run-typed: runtime typed
+	$(RUNTIME) $(DETACH) $(EX)/typed.wasm
+
+# compares attaching, reading and the copying ABI for both ways to detach (optimized build)
+bench:
+	cd runtime && cargo build --release
+	cd examples && cargo build --release --target wasm32-wasip3 -p bench-main -p bench-callee
+	wasm-tools compose --skip-validation -o $(EXR)/bench.wasm $(EXR)/bench-main.wasm -d $(EXR)/callee.wasm
+	runtime/target/release/runtime --detach=strict $(EXR)/bench.wasm
+	runtime/target/release/runtime --detach=keep $(EXR)/bench.wasm
 
 # native build option: shared libraries using the symmetric ABI, no wasm runtime involved
 native:
 	cd pub-sub && cargo build --target-dir target/native --workspace $(NATIVE)
-	cd examples && cargo build --target-dir target/native -p starter -p partition $(NATIVE)
+	cd examples && cargo build --target-dir target/native -p starter -p partition -p pool $(NATIVE)
 
 run-native:
 	cd pub-sub && cargo run --target-dir target/native -p subscriber $(NATIVE)
 	cd examples && cargo run --target-dir target/native -p starter $(NATIVE)
 	cd examples && cargo run --target-dir target/native -p partition $(NATIVE)
+	cd examples && cargo run --target-dir target/native -p pool $(NATIVE)
 
 clean:
 	cd runtime && cargo clean

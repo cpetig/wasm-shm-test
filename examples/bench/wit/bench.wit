@@ -1,0 +1,25 @@
+package test:bench;
+
+/// passed by the canonical ABI: copied into memory allocated by the callee
+interface plain {
+    sum: func(values: list<u64>) -> u64;
+    /// total length, each string is a separate allocation with the canonical ABI
+    lengths: func(names: list<string>) -> u32;
+}
+
+/// the same functions, selected by the `shared_memory` option
+interface shared {
+    sum: func(values: list<u64>) -> u64;
+    /// total length, each string is a separate allocation with the canonical ABI
+    lengths: func(names: list<string>) -> u32;
+}
+
+world callee {
+    export plain;
+    export shared;
+}
+
+world app {
+    import plain;
+    import shared;
+}

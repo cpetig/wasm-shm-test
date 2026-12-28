@@ -48,20 +48,176 @@ instructions see the [README](README.md).
 - Large input objects (beyond the flattened capacity) are passed in a shared
   memory buffer
 - For output objects the caller provides a pre-allocated shared memory buffer
-  as the last argument. The callee is free to return a different buffer, even
-  returning the buffer at a later time, e.g. to enable zero-copy double buffering
-  for write. If the buffer is too small the callee can either return a newly
-  allocated buffer or an invalid handle.
-- For returning shared read-only memory a `borrow<T>` annotation of the 
-  function result makes most sense.
-  - Similarly `borrow<T>` arguments indicate that the ownership of a buffer is not
-    transferred. This feeds the need for a standardized way to duplicate memory handles.
+  as the last argument, which is lent exclusively for the duration of the call.
+  The callee is free to return a different buffer, e.g. a newly allocated one if
+  the buffer is too small, or existing data from somewhere else.
+- Arguments and results are read-only for the receiver, and the storage remains
+  the property of whoever allocated it, see
+  [Leases](#leases-publishing-read-only-data).
 
 ### Argument flattening semantics (still sketchy idea)
 
 - Each parameter should become its own memory block handle, if a bundle is
   intended simply place the parameters in a struct. This is undistinguishable for
   the normal canonical case, with shared memory it makes a difference.
+
+## Leases: publishing read-only data
+
+Data is passed on as a *lease*: `lease` publishes the valid bytes of a block, as
+given to `detach` by the last writer, and returns a new handle to them.
+
+- **Read-only and unchanging.** A lease can't be attached for writing, and while
+  it exists nobody else can write to these bytes either: not through the
+  original handle, a clone, a partition or the parent (`busy`).
+- **The storage stays with its owner.** The receiver owns the handle, not the
+  memory. The owner can write again after the last handle derived from the lease
+  is dropped. This is the pub-sub model.
+- **Publishing needs a detached block.** `lease` fails with `busy` while any part
+  of the range is attached for writing, so there is no writable mapping left.
+- **Receivers can pass it on**, by `clone`, `create-partition` or another
+  `lease`, each of which keeps the bytes locked.
+
+```mermaid
+sequenceDiagram
+    participant P as Producer (owns the storage)
+    participant H as Host
+    participant C as Consumer
+    P->>H: attach(write), fill, detach(valid)
+    P->>H: lease
+    H-->>P: read-only handle
+    P->>C: call or publish
+    C->>H: attach or read
+    P->>H: attach(write)
+    H-->>P: busy
+    P->>H: released (async)
+    C->>H: detach, drop the handle
+    H-->>P: released, the storage can be reused
+```
+
+A WIT `borrow` isn't sufficient for this: it can't be returned from a function,
+and a subscriber needs the data longer than the call which delivered it. For
+arguments a `borrow` of a lease is passed. The callee can `clone` it to keep the
+data.
+
+**Waiting.** `released` is an async function which returns once there is neither an
+attachment, nor a lease, nor a partition left.
+
+**Pools.** The pub-sub component is an example of a component managing memory.
+`allocate` hands out a *partition* of a block in its pool, never the block itself.
+Partitions can't overlap, and a lease keeps its partition alive. So
+`create-partition` fails with `overlap` until the publisher and all subscribers
+dropped their handles, and the pool needs no bookkeeping of its own. If all
+blocks are in use `allocate` waits for `released` of any of them. `publish`
+sends a lease, also of blocks which don't belong to the pool.
+
+## Draft: a shared memory canonical option
+
+The `shared_memory` option of the wit-bindgen fork implements a subset of the
+proposal above without any change to the component model. It rewrites the
+signatures before generating code:
+
+```wit
+summarize: func(readings: list<reading>, threshold: f32) -> list<string>;
+// becomes
+summarize: func(readings: borrow<memory-block>, threshold: f32,
+                result-buffer: borrow<memory-block>) -> returned;
+
+variant returned {
+    in-place,             // in the result buffer, detach told the size
+    other(memory-block),  // in a different block, typically a lease
+    overflow(bytes),      // no result, this size would be sufficient
+}
+```
+
+- Every parameter containing a `list` or `string` becomes its own
+  `borrow<memory-block>`, a lease created by the caller. An offset isn't
+  necessary: a bundle is a record, and the pointers inside are relative.
+- A result containing one is described by `returned`.
+- Everything else is unchanged.
+
+**Results.** The caller lends its buffer exclusively. It owns the buffer all the
+time, so it isn't lost on failure, and after `in-place` it creates the lease
+itself. This checks that the callee has detached. The callee
+chooses between three ways:
+
+```mermaid
+flowchart TD
+    A[callee has a result] --> B{exists already<br/>in shared memory?}
+    B -- yes --> O[other: lease of the existing block,<br/>e.g. from upstream, on to device DMA]
+    B -- no --> C{fits into the<br/>buffer of the caller?}
+    C -- yes --> I[in-place]
+    C -- no --> D{willing to allocate?}
+    D -- yes --> N[other: lease of a new, larger block]
+    D -- no --> V[overflow: required size]
+```
+
+Returning a different block is the normal reaction to an overflow, because the
+caller would have to repeat the call (and its side effects) otherwise. The
+generated Rust code does this in `Output::fill`, only writing the value is
+repeated. `overflow` is for callees which must not allocate or need the
+particular buffer. A device driver has to expect a block from elsewhere: it either can
+use it for DMA or copies it.
+
+**Lazy access.** The callee gets a handle and decides when and how to access the
+data: `attach` maps it, `read` copies it into linear memory. Forwarding it
+needs neither. `layout` tells what the
+host expects to be faster (see [Strict or permanent mappings](#strict-or-permanent-mappings)). GC languages can only use a copy,
+because a mapping can't become a GC object.
+
+**Alignment.** A block starts at a multiple of 8 bytes, which is sufficient for
+all canonical ABI types. Only a partition can have a smaller alignment, given
+by its start. `layout` reports it. The address modulo 8 is the same for
+every attachment, so data aligned for its writer is aligned for every reader.
+
+**Layout.** A block starts with the value, laid out by the `alignment` and
+`elem_size` rules of the canonical ABI for 32 bit memories. The only difference:
+the pointer of a list or string is an unsigned offset *relative to the position
+of the pointer itself*. The data it refers to is always located behind it. This
+is `flat-types-rust` with `u32` as the index type.
+
+**As a canonical option.** With `canon lift` and `canon lower` options
+(`shared-memory`), the core signature would be the one above, but the type of
+the component remains `list<reading>`. That is what the rewriting can't provide:
+
+- One side alone could choose shared memory. If the other one uses linear
+  memory, the host copies between the block and `realloc`ed memory.
+- The host knows the type of the contents, so it can validate them and
+  translate handles.
+
+**Validation (not implemented).** The host should check the contents once when
+they are published: relative pointers (bounds and alignment), discriminants,
+`bool`, `char` and UTF-8. The lease guarantees that the result of this check stays true, and the
+host can remember "valid as type T" to skip it when the block is forwarded. The
+cost depends on the type: `list<u8>` or `list<f32>` only need the bounds of one
+pointer. For calls the type is known from the signature. `publish` and
+`stream<memory-block>` of pub-sub would need a typed variant. Until then the
+readers have to check: `flat-types-rust` does this at each access.
+
+**What is missing.**
+
+1. **Validation** by the host, see above.
+2. **Exclusive borrow.** The callee can `clone` the borrowed result buffer and
+   use it after the call. It can't change published data this way, but it can
+   see later contents, or block the owner by keeping it attached. The canonical
+   option should forbid this.
+3. **Slow subscribers.** A subscriber which keeps its leases blocks the publisher once
+   the pool is empty. There is no way to revoke a lease.
+4. **Handles inside of the data.** The index of a resource, stream or future
+   only means something to one component. Either the host translates it when
+   publishing, or handles are passed separately and the data refers to them by
+   position.
+5. **`stream<list<T>>` and `future<string>`.** These would become streams of
+   leases, as in pub-sub.
+6. **Stale data.** A block used again still contains the previous message in
+   padding and behind the lease up to the end of the page, visible to the next
+   reader.
+7. **Shared pages.** Locks are per byte, but mappings are per page. A component
+   writing to a partition can also reach its neighbors in the same page, even if
+   they are leased. Between components which don't trust each other partitions
+   have to be page aligned.
+8. **Built-ins.** `attach`, `detach`, `read` and `add-storage` refer to a linear
+   memory, so they should be canonical built-ins with a `memory` option instead of
+   functions of a host interface.
 
 ## Ownership transfer in detail
 
@@ -89,7 +245,7 @@ noticing.
 The in-process implementation of the native build (`pub-sub/src/lib.rs`)
 follows steps 1 to 3; a write attachment there starts from an empty block
 instead of reporting the unconsumed rest. The wasm runtime enforces the
-exclusion of step 1 (`busy`) but not the byte counts yet.
+exclusion of step 1 (`busy`) and tracks the valid bytes, but not the consumed ones.
 
 ## Rights and partitions
 
@@ -124,10 +280,10 @@ block (rw) [0 ........................................ 16384)
   and valid/consumed bytes. Its data is the parent's storage: a write through
   the partition is visible through the parent at offset `start`. It keeps the
   parent's storage alive, even after the parent handle is dropped.
-- **Open: the parent's access.** For now, the parent and its clones can still
-  attach the whole block independently of its partitions. The intended rule
-  is that handing out a partition locks its range in the parent, so that
-  write-exclusive/read-shared also holds between a parent and its partitions.
+- **The parent's access.** The parent can still attach the whole block, but
+  write-exclusive/read-shared holds for each byte of the storage, independent of
+  the handle: the parent is `busy` while a partition is attached for writing, and
+  vice versa. A partition which isn't attached (or leased) doesn't lock anything.
 - **Alignment.** Natively a partition's address is the parent's address plus
   `start`. On an `mmap` host only whole pages can be mapped, so the runtime
   maps from the page boundary at or below `start` and returns the interior
@@ -184,6 +340,68 @@ So memory blocks wouldn't replace lazy lowering. They would cover the large,
 long-lived payloads (frames, tensors, DMA buffers) where even a single copy
 per hop dominates the cost.
 
+## Strict or permanent mappings
+
+The locks alone prevent conflicts between well-behaved components. Changing the
+mapping at `attach` and `detach` only adds the protection against others. So the host
+can choose, and even change its mind for each `detach`:
+
+- **Strict** (`--detach=strict`, default): `detach` removes the mapping. Any later access
+  fails to reach the shared data.
+- **Permanent** (`--detach=keep`): `detach` only releases the lock. The next `attach` of the
+  same bytes finds the mapping in place. If the donated storage is full, the
+  oldest unused mapping is replaced, and it is removed when the block is gone.
+- `--detach=alternate` switches each time, just for testing.
+
+A client can't tell the difference: all examples give the same output with
+each of the three. It would only notice by accessing memory after `detach`, which is an
+error in any case. `layout` has a hint (`prefer-attach`), so that clients don't
+need to know which of `attach` and `read` is faster in the current mode.
+
+**What permanent mappings give up:** a faulty or malicious component can still read
+a block after `detach`, and a former writer can change data it has already
+published. All guarantees of a [lease](#leases-publishing-read-only-data) then
+depend on the producer. A component which only had read access still can't write.
+A sensible policy would be permanent mappings between components which trust
+each other, and strict ones at trust boundaries.
+
+**Measurements** (`make bench`, optimized build, one Linux machine, median of batches,
+range of several runs, µs). Accessing one block, including reading all of it once:
+
+| size | `attach`, strict | `attach`, permanent | `read` |
+| - | - | - | - |
+| 64 B | 12 - 15 | 1.2 | 1.8 - 2.1 |
+| 4 KiB | 12 - 14 | 1.3 - 1.5 | 2.0 - 2.6 |
+| 64 KiB | 30 - 31 | 5.9 - 6.4 | 12 - 15 |
+| 256 KiB | 68 - 76 | 15 - 21 | 57 - 65 |
+| 1 MiB | 195 - 243 | 66 - 76 | 229 - 279 |
+
+Permanent mappings reduce `attach` to the cost of two host calls, about 1.2 µs for any
+size. Strict ones need about 10 µs for changing the mapping twice, and a page fault
+for each page. Strict clients therefore copy up to 64 KiB.
+
+Creating a list, passing it to another component and reading it there, with the
+canonical ABI (copy) and the `shared_memory` option of wit-bindgen:
+
+| size | `list<u64>`: copy | strict | permanent | `list<string>`: copy | strict | permanent |
+| - | - | - | - | - | - | - |
+| 64 B | 0.9 - 1.2 | 20 - 26 | 3.6 - 5.8 | 1.2 - 2.1 | 18 - 25 | 3.6 - 5.8 |
+| 4 KiB | 1.5 - 2.6 | 21 - 30 | 4.0 - 6.6 | 17 - 32 | 28 - 40 | 7.3 - 13 |
+| 16 KiB | 3.8 - 7.0 | 42 - 48 | 5.2 - 8.6 | 68 - 121 | 53 - 71 | 18 - 36 |
+| 64 KiB | 12 - 24 | 118 - 122 | 10 - 16 | 253 - 511 | 155 - 235 | 60 - 107 |
+| 256 KiB | 50 - 92 | 238 - 284 | 29 - 45 | 1021 - 1974 | 563 - 860 | 262 - 458 |
+| 1 MiB | 310 - 620 | 508 - 941 | 137 - 191 | 4531 - 7700 | 2113 - 2575 | 976 - 1744 |
+
+- For a **single hop with plain data** a strict mapping is slower than the copy at every
+  size measured. It can only pay off when the data travels through several components
+  without each of them reading it.
+- **Permanent mappings** are faster than the copy from 64 KiB on (about 3 times at
+  1 MiB), slower for small values.
+- For **nested data** permanent mappings are faster from 4 KiB on and strict ones from
+  16 KiB on, because
+  there is no allocation per string. This is the effect of the flat layout, not
+  of the mapping. The canonical numbers include creating the strings in the caller.
+
 ## Implementation notes
 
 - **Runtime (wasmtime, Linux).** Each block is an unlinked temporary file of
@@ -197,6 +415,9 @@ per hop dominates the cost.
   leaving a hole in linear memory, and returns the piece to the pool. The
   runtime finds the guest's memory base by wrapping the lifted resource and
   area types, which uses wasmtime internals.
+- **Locks.** Each storage has a table of locked byte ranges, shared by the block and
+  everything derived from it. An attachment holds a write or read lock, a lease
+  a read lock.
 - **Without an MMU.** `minimum-size` and `optimum-size` may return 0. The
   guest then skips `add-storage`, and `attach` returns addresses the guest
   can already reach, e.g. a region the MPU opens for the duration of the
@@ -274,9 +495,6 @@ What this means for memory blocks:
 
 - **Drop while attached.** Should dropping the last handle of an attached
   block trap, defer until detach, or unmap immediately?
-- **Locking partitioned ranges in the parent.** See
-  [Rights and partitions](#rights-and-partitions). This needs the attach
-  exclusion to work on byte ranges, not whole blocks.
 - **Enforcement cost.** Exclusive write attachment is cheap to check in the
   host. Revoking a mapping when a block is handed on (instead of trusting the
   guest to detach first) costs an MMU operation per hop.
@@ -286,9 +504,6 @@ What this means for memory blocks:
 - **memory64.** `bytes` is `u32`; blocks larger than 4 GiB or 64-bit memories
   need a wider type. The component model spec now has rules for memory64
   (not implemented yet), which `add-storage` and `attach` should follow.
-- **Alignment of contents.** Data written at one mapping address must be
-  readable at another. Plain bytes and flat (relative pointer) encodings work;
-  absolute pointers inside a block don't.
 - **Threads.** With shared-everything threads several threads of one
   component could attach the same block. Read attachments generalize; write
   attachments need a per-thread or per-task owner.

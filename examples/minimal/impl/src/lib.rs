@@ -37,7 +37,8 @@ impl Guest for MyGuest {
         unsafe {
             mem.write(mem.read() + 1);
         }
-        buffer.detach(0);
+        // all of the block has contents
+        buffer.detach(data.size);
     }
 }
 

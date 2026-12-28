@@ -92,7 +92,7 @@ fn main() {
     unsafe { p4_ptr.write(0xA5) };
     unsafe { p4_ptr.add(999).write(0x5A) };
     p4.detach(1000);
-    // the parent works while its partitions exist (TODO in shm.wit: lock the range)
+    // the parent works while its partitions exist
     let area = block.attach(read()).ok().unwrap();
     let base = ptr(area);
     assert_eq!(unsafe { base.add(off as usize).read() }, 0xA5);
@@ -101,14 +101,89 @@ fn main() {
     block.detach(0);
     println!("ok: marker written through p4 is visible in the parent at {off}, as is p1's pattern at 0");
 
-    // --- the parent stays usable, even while a partition is attached for writing
+    // --- write exclusive, read shared also applies between the parent and its partitions
     let part = p1.attach(write()).ok().unwrap();
-    let whole = block.attach(write()).ok().unwrap();
-    unsafe { ptr(whole).write(0x42) };
-    assert_eq!(unsafe { ptr(part).read() }, 0x42);
+    assert!(matches!(block.attach(write()), Err(Error::Busy)));
+    assert!(matches!(block.attach(read()), Err(Error::Busy)));
+    // different ranges are independent
+    let other = p4.attach(write()).ok().unwrap();
+    unsafe { ptr(part).write(0x42) };
+    let _ = ptr(other);
+    p4.detach(0);
     p1.detach(1);
-    block.detach(1);
-    println!("ok: parent attached for write while p1 is, both see the same bytes");
+    let whole = block.attach(read()).ok().unwrap();
+    assert!(matches!(p1.attach(write()), Err(Error::Busy)));
+    assert_eq!(unsafe { ptr(whole).read() }, 0x42);
+    block.detach(0);
+    println!("ok: the parent is busy while a partition is attached for write, and vice versa");
+
+    // --- a lease publishes a range: read-only, and nobody can write until it is dropped
+    let _ = ptr(p1.attach(write()).ok().unwrap());
+    assert!(matches!(p1.lease(), Err(Error::Busy)));
+    p1.detach(0);
+    assert!(matches!(p1.lease(), Err(Error::Empty)));
+    let _ = ptr(p1.attach(write()).ok().unwrap());
+    p1.detach(10);
+    // the lease has the size given to detach
+    assert_eq!((p1.layout().size, p1.layout().valid), (PAGE, 10));
+    let lease = p1.lease().ok().unwrap();
+    assert_eq!((lease.layout().size, lease.layout().valid), (10, 10));
+    assert!(matches!(lease.attach(write()), Err(Error::ReadOnly)));
+    assert!(matches!(p1.attach(write()), Err(Error::Busy)));
+    assert!(matches!(block.attach(write()), Err(Error::Busy)));
+    let area = lease.attach(read()).ok().unwrap();
+    assert_eq!(area.size, 10);
+    assert_eq!(unsafe { ptr(area).read() }, 0x42);
+    lease.detach(0);
+    println!("ok: lease of p1, p1 and the parent are busy for writers");
+    // everything derived from it keeps the lock
+    let derived = lease.clone().create_partition(0, 5, read()).ok().unwrap();
+    assert_eq!(derived.layout().valid, 5);
+    let again = lease.lease().ok().unwrap();
+    drop(lease);
+    drop(again);
+    assert!(matches!(p1.attach(write()), Err(Error::Busy)));
+    // the owner can wait for it
+    let owner = p1.clone();
+    let order = wit_bindgen::block_on(async move {
+        let order = std::cell::RefCell::new(Vec::new());
+        futures::join!(
+            async {
+                owner.released().await;
+                order.borrow_mut().push("released");
+            },
+            async {
+                order.borrow_mut().push("drop");
+                drop(derived);
+            }
+        );
+        owner.released().await; // returns immediately
+        order.into_inner()
+    });
+    assert_eq!(order, ["drop", "released"]);
+    let _ = ptr(p1.attach(write()).ok().unwrap());
+    p1.detach(1);
+    // the lease didn't release the range of the partition
+    assert!(matches!(block.create_partition(0, 10, read()), Err(Error::Overlap)));
+    println!("ok: writable again after the last handle derived from the lease was dropped");
+
+    // --- copy instead of attach, alignment
+    assert_eq!(block.layout().alignment, 8);
+    assert_eq!((p4.layout().size, p4.layout().alignment), (1000, 4));
+    let _ = ptr(p4.attach(write()).ok().unwrap());
+    p4.detach(1000);
+    let mut copy = vec![0u8; 1000];
+    let dest = |copy: &mut [u8]| MemoryArea {
+        addr: unsafe { Address::from_handle(copy.as_mut_ptr() as usize as _) },
+        size: copy.len() as u32,
+    };
+    assert!(matches!(p4.read(dest(&mut copy[..999])), Err(Error::WrongSize)));
+    p4.read(dest(&mut copy)).ok().unwrap();
+    assert_eq!((copy[0], copy[999]), (0xA5, 0x5A));
+    let _ = ptr(p4.attach(write()).ok().unwrap());
+    assert!(matches!(p4.read(dest(&mut copy)), Err(Error::Busy)));
+    p4.detach(0);
+    println!("ok: read copies the block, busy while attached for write");
 
     // --- a range is free again when the last handle of its partition is gone
     assert!(matches!(block.create_partition(0, PAGE, read()), Err(Error::Overlap)));

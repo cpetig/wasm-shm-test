@@ -66,9 +66,9 @@ impl exports::test::complex::sender::Guest for MyWorld {
         wit_bindgen::spawn(async move {
             for i in 1..11 {
                 wait_for(1_000_000_000).await;
-                let (mut buffer, _initialized) = publisher.allocate();
+                let mut buffer = publisher.allocate().await;
                 if write_to_buffer(i, &mut buffer).is_ok() {
-                    publisher.publish(buffer);
+                    publisher.publish(buffer).expect("detached");
                 }
             }
         });
