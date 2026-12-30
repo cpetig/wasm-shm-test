@@ -1,0 +1,165 @@
+# Handoff: GC instructions as views on flat shared memory
+
+Status: 30 December 2026. Written by Claude at the end of a design chat with Christof Petig.
+The statements first marked (unverified) were checked on the same day against the sources: synth
+`main` `5b0b5313` (0.92.2), component-model PR #773 at `e2eac9d` and PR #640 at `1fb578e`.
+
+## Goal
+
+A guest reads shared memory blocks with standard Wasm GC instructions (`struct.get`, `array.get`,
+`array.len`). The runtime or AoT compiler lowers them to plain loads on flat data. The guest needs
+no knowledge of the memory layout, the firmware needs no garbage collector.
+
+WIT defines the types at the interface. The binary layout in the block is fixed (below) and must not
+change with the internal representation of references.
+
+## Repositories
+
+| Repo | Role here | Write access |
+|---|---|---|
+| `cpetig/wasm-shm-test` | shared memory blocks: attach/detach, rights, partitions (`DESIGN.md`) | yes |
+| `cpetig/flat-types-rust` | flat list and string types, writer | yes |
+| `cpetig/wasm-embedded` | STM32F429 demo: wac, meld, synth, firmware, differential tests | yes |
+| `cpetig/wasmtime-adapter`, branch `arm32-size` | Wasmtime fork with the Thumb-2 backend | yes |
+| `pulseengine/synth` | AoT compiler, target for the lowering | fork (`cpetig/synth`) and pull requests, no direct push |
+| `pulseengine/meld` | component fusion | fork (`cpetig/meld`), only needed if GC types must survive fusion |
+
+`wasm-embedded` also expects a Wasmtime checkout at `../wasmtime` and wohl, relay and WAMR in
+`~/extsrc` (see its README and `scripts/setup.sh`).
+
+## Settled
+
+1. **List and string pair:** `{delta, length}`, both IDX (u8, u16 or u32), little-endian, unsigned.
+   `delta` is relative to the address of the pair itself. Confirmed by the byte dumps in the
+   September 2024 slides, which are tests here.
+2. **Nesting:** records, and the pairs of nested lists, are stored inline in their parent.
+3. **Alignment:** as in the component model's canonical ABI. The pair aligns to IDX. Blocks and
+   partitions must start at a multiple of 8.
+4. **Records:** a reference is the address of the record.
+5. **Arrays:** a reference is two values, the absolute address of the elements and the length, as the
+   canonical ABI passes a list. Capacity exists only on the producer side.
+6. **`detach` doesn't revoke views** (Christof, 30 December 2026). Fault isolation is added at the system
+   level where it is needed, the canonical ABI stays the same. See "Mixed criticality".
+
+Proposed by Claude, not yet confirmed by Christof:
+
+- Zero all padding and unused slots, because blocks cross trust boundaries.
+- Verify blocks from untrusted producers once, then keep them read-only.
+
+## Mixed criticality
+
+Components of different criticality share a device, so a fault in one must not disturb a more critical
+one. The compiled code doesn't provide this, and doesn't have to: neither the WIT nor the calls change
+when the system adds it. What Claude derives from this (not yet confirmed by Christof):
+
+- `--safety-bounds software` keeps a component inside its own memory and `blocks`, but `blocks` holds the
+  blocks of all components. Between criticality levels it isn't enough.
+- Options at such a boundary: the MPU grants each component only its attached blocks (32 byte to
+  4 GiB regions, a power of two in size and alignment on the M4, so it affects the pool), or the
+  system copies. On Linux a strict `detach` removes the mapping.
+- A trap in the critical component is a disturbance as well. Data from a less critical producer has to
+  be verified before use, and the producer must have lost write access before the verification.
+
+## Code in this bundle
+
+`gcview.mjs` is a wasm-to-wasm pass, `test.mjs` its tests (`node test.mjs`, Node 22+, no
+dependencies). See `README.md` for accepted modules. Tested: 600 random values give the same results
+as V8's real GC, the slide dumps read correctly, and corrupted blocks accepted by the verifier never
+read out of bounds.
+
+`synth-test.mjs` compiles the lowered module with synth and runs the Thumb-2 code in QEMU: 33,313
+calls give the same results and traps as V8, for all three index widths, aligned and unaligned data,
+`--safety-bounds none` and `software`. With `software` this includes corrupted blocks and wild
+references. **Not tested: meld, the board.**
+
+**Known defect:** the pass treats every `(array T)` as a pair. Bounded and fixed-length lists have
+the same GC type but another layout, so they would be read incorrectly.
+
+**Gap in the verifier:** `verifyBlock` only checks positions, lengths and alignment. PR #773 also traps on
+a `bool` other than 0 or 1, stray `flags` bits, an invalid `char`, `string` or discriminant. The GC
+type can't tell a `bool` from a `u8`, so these checks need the WIT type as well.
+
+## Result with synth
+
+`synth compile consumer.lowered.wasm --target cortex-m4f --relocatable --all-exports` compiles all 8
+functions, with the installed 0.91.0 and with 0.92.2. `.text` is 904 bytes with `--safety-bounds none`
+and 1108 with `software` (1096 and 1632 when an array reference was the address of its pair, because
+every access read the pair again). `blocks` is memory 1: the embedder places the section `.synth.wasm_mem_1`
+(64 KiB, aligned to 64 KiB), its address is the symbol `__synth_wasm_data_1`.
+
+What synth refuses, always with an error and never with wrong code:
+
+| Case | Result |
+|---|---|
+| `--safety-bounds mask` | all functions: not lowered for memory 1 |
+| `--safety-bounds mpu` | needs `--embedder-mpu`, the firmware has to program the regions |
+| self-contained image (no `--relocatable`) | several memories need `--relocatable` |
+| `cortex-m3`, `cortex-m4` | only `hottest`: `f32` needs an FPU target |
+| RISC-V and AArch64 backends | no support for several memories |
+| functions returning two values | neither calls nor exports (synth #1450), see step 2 |
+| `consumer.wasm`, not lowered | all functions: `array.get`, `array.get_u` and `array.len` are unknown |
+
+With `none` there is no protection at all, so only verified blocks and trusted references may be used.
+
+## Next steps
+
+1. Done: `node test.mjs`, and `consumer.lowered.wasm` with synth's multi-memory path (see above).
+2. Done: two-value array references. synth has no multi-value, so a function returning just an array
+   returns the address, and the length in the exported global `view_len`, which the caller reads
+   right after the call. A host function returning an array has to set it. An array among several results
+   uses multi-value, which V8 runs and synth refuses.
+3. Add the other list layouts. This needs the WIT type of each field, because the GC type alone doesn't tell
+   the three layouts apart:
+   - `list<T, N>`: N inline elements, constant length.
+   - `list<T, ..N>`: length in the smallest unsigned integer that holds N, padding to the element
+     alignment, N inline slots. Alignment is the larger of the two. PR #640 agrees, except for the width of the
+     length: `varint_type` uses `ceil(log2(N)/8)`, which gives 1 byte for N = 256 and 2 bytes for
+     N = 65536, too small for a full list. This looks like a bug in the PR (the formula is
+     right for discriminants, which only go up to N - 1). Settle it there before implementing these N.
+4. `flat-types-rust`: done on the branch `shared-memory` (`930d61a`), not on `main`: alignment
+   padding, u16 and u32 indexes, `#[repr(C)]` headers. It pads by the memory address, so the block has to be
+   aligned while writing. Still open: zeroing the padding.
+5. Lower the GC instructions directly in synth, using the pass as the reference in a differential
+   test. A reference can be an ordinary i32 value: no stack maps, no barriers.
+6. Measure on the board against the `p3` path, which pays for lists and records today.
+
+Later: variants, options, writing (`struct.new`, `array.new*`), porting the pass to Rust
+(`wasmparser`, `wasm-encoder`).
+
+## Traps
+
+- **Null on the STM32F4:** address 0 is normally readable, so a null load doesn't fault. The profile
+  accepts only non-null references.
+- **CCM:** DMA can't reach it, and the linear memory is there now. Blocks for DMA go to SRAM or SDRAM.
+- **Unaligned data:** `LDRD` and `VLDR` fault on the M4. synth ignores the alignment hint, the objects with
+  and without `--unaligned` are identical, but this is safe today: it reads linear memory
+  only with `LDR`, `LDRH` and `LDRB` (an `i64` or `f64` as two words, an `f32` through a core register) and uses `VLDR`
+  only for its stack. The core must allow unaligned access (`CCR.UNALIGN_TRP` = 0, the reset value). A
+  future optimization in synth could break this, so keep `synth-test.mjs` or an upstream test for it.
+- **Relocations:** the pass changes code offsets and rejects `--emit-relocs` modules, which meld
+  needs. Start with a single module, or teach the pass to update relocations.
+- **synth and GC:** still nothing in 0.92.2. Its census (`docs/status/SPEC_FAMILY_CENSUS.md`) lists 0 of
+  16 GC spec files as complete and 2 as partial on ARM. It decodes and validates GC types, but no backend
+  lowers a GC instruction.
+- **Copy-on-write for lazy values:** with `MAP_PRIVATE`, pages the receiver hasn't written may still
+  show later writes by the producer. The block must stay unwritten while mapped.
+- **Partitions:** a parent can still write to a range it handed out. Read-only guarantees need that
+  rule settled in `wasm-shm-test`.
+
+## Suggested changes to `wasm-shm-test/DESIGN.md`
+
+- The outlook says the GC option doesn't change whether values are copied between components. PR #773
+  now requires reusing immutable GC objects if both sides use the GC ABI, the string encoding
+  matches (only relevant if the type contains strings) and the type contains no handles, streams, futures or
+  error contexts. An outer object which can't be reused may still contain reused inner ones.
+- Add a one-way `freeze`: read-only until the last handle is dropped.
+- Mention page faults, TLB flushes and a break-even size next to "0 copies" in the cost table.
+
+## References
+
+- GC canonical ABI: https://github.com/WebAssembly/component-model/pull/773 (open in December 2026)
+- Bounded lists: https://github.com/WebAssembly/component-model/pull/640 (open)
+- Flat data: https://github.com/WebAssembly/component-model/issues/398
+- GC storage types in #773 (`gc_storage_type`): `bool`, `s8` and `u8` are `i8`, `s16` and `u16` are `i16`,
+  `char` is `i32`, `flags` are the smallest of `i8`, `i16` and `i32` that fits, enums like their
+  discriminant. The sizes match the flat layout.
