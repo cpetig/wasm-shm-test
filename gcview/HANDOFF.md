@@ -86,6 +86,10 @@ Copying the block takes 912 cycles. The view needs no copy, but loops are about 
 synth's code: locals stay on the stack and are loaded again for each use, and every comparison is first stored as 0 or 1. The
 pass adds one check of the index per element, which `sum_samples` has already done itself.
 
+**Alignment** matters little. The same code reading the block at an odd address needs 5492 instead of 5364 cycles for `sum_samples`
+(2 %) and 102 instead of 98 for `time`. Relying on alignment synth could use `LDRD` for an `i64` and `VLDR` for an `f32`, which saves
+about one cycle each. Removing the second check of the index and keeping locals in registers would save much more.
+
 **Known defect:** the pass treats every `(array T)` as a pair. Bounded and fixed-length lists have
 the same GC type but another layout, so they would be read incorrectly.
 

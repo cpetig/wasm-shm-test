@@ -278,6 +278,8 @@ memory, but it holds the blocks of everybody.
 
 ## Draft: a shared memory canonical option
 
+[PROPOSAL.md](PROPOSAL.md) is a shorter version of this for a discussion of the component model.
+
 The `shared_memory` option of the wit-bindgen fork implements a subset of the
 proposal above without any change to the component model. It rewrites the
 signatures before generating code:
@@ -366,8 +368,8 @@ readers have to check: `flat-types-rust` does this at each access.
    use it after the call. It can't change published data this way, but it can
    see later contents, or block the owner by keeping it attached. The canonical
    option should forbid this.
-3. **Slow subscribers.** A subscriber which keeps its leases blocks the publisher once
-   the pool is empty. There is no way to revoke a lease.
+3. **Slow subscribers.** The host can [withdraw leases](#limiting-slow-subscribers) which aren't attached. The canonical
+   option has to exclude the arguments of a running call from this.
 4. **Handles inside of the data.** The index of a resource, stream or future
    only means something to one component. Either the host translates it when
    publishing, or handles are passed separately and the data refers to them by
