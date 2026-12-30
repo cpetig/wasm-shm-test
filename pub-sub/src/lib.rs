@@ -74,8 +74,8 @@ struct MyPublisher {
     // can't overlap, `create-partition` fails as long as any handle to it exists, including
     // the leases sent to subscribers.
     pool: Vec<MemoryBlock>,
-    // position in the pool to start searching from
-    next: AtomicUsize,
+    // positions in the pool, the one allocated last is at the end
+    order: Mutex<Vec<usize>>,
 }
 
 #[cfg(feature = "symmetric")]
@@ -86,13 +86,12 @@ export!(SharedImpl);
 use std::{
     future::IntoFuture,
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     },
 };
 
 #[cfg(feature = "symmetric")]
-use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 #[cfg(feature = "symmetric")]
 use wit_bindgen::rt::EventGenerator;
 
@@ -429,25 +428,31 @@ impl pub_sub::GuestPublisher for Arc<MyPublisher> {
             element_size,
             subscribers: Mutex::new(Vec::new()),
             pool: (0..elements).map(|_| mem_new(element_size)).collect(),
-            next: AtomicUsize::new(0),
+            order: Mutex::new((0..elements as usize).collect()),
         })
     }
     async fn allocate(&self) -> MemoryBlock {
         loop {
-            for _ in 0..self.pool.len() {
-                let index = self.next.fetch_add(1, Ordering::Relaxed) % self.pool.len();
+            let order = self.order.lock().unwrap().clone();
+            for index in order.iter().copied() {
                 match mem(&self.pool[index]).create_partition(
                     0,
                     self.element_size,
                     AttachOptions::WRITE,
                 ) {
-                    Ok(block) => return block,
+                    Ok(block) => {
+                        let mut order = self.order.lock().unwrap();
+                        order.retain(|i| *i != index);
+                        order.push(index);
+                        return block;
+                    }
                     Err(Error::Overlap) => {}
                     Err(e) => panic!("allocate: {}", e.message()),
                 }
             }
-            // any of them is sufficient
-            let released = self.pool.iter().map(|block| Box::pin(mem(block).released()));
+            // Any of them is sufficient. The host can withdraw leases to fulfil this, so start with
+            // the oldest one: `select_all` doesn't ask for more after the first success.
+            let released = (order.iter()).map(|i| Box::pin(mem(&self.pool[*i]).released()));
             futures::future::select_all(released).await;
         }
     }

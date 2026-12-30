@@ -75,7 +75,7 @@ run-pool: runtime pool
 	$(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/pool-composed.wasm
 
 run-limit: runtime limit
-	$(RUNTIME) $(DETACH) $(LEASE) --read-limit=2 $(EX)/limit-composed.wasm
+	$(RUNTIME) $(DETACH) $(LEASE) --read-limit=2 --withdraw-leases $(EX)/limit-composed.wasm
 
 run-typed: runtime typed
 	$(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/typed.wasm

@@ -40,7 +40,8 @@ interface exchange {
         overlap,
         // create-partition: start+size exceeds the block, or size is 0
         out-of-range,
-        // lease: there are no valid bytes to publish
+        // lease: there are no valid bytes to publish,
+        // attach, read and others: the host has withdrawn this lease (see released)
         empty,
     }
     record block-layout {
@@ -130,6 +131,8 @@ interface exchange {
         // Wait until nothing prevents the owner from using this block again:
         // there is no attachment or lease of any part of it, and no partition
         // created from it. Somebody else can still be faster to attach it.
+        // The host can withdraw leases which aren't attached to fulfil this, if
+        // the handle has write access. Using such a lease fails with `empty`.
         released: async func();
 
         // copy the valid bytes to `dest` instead of attaching it, this is

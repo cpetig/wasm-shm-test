@@ -68,7 +68,8 @@ given to `detach` by the last writer, and returns a new handle to them.
 
 - **Read-only and unchanging.** A lease can't be attached for writing, and while
   it exists nobody else can write to these bytes either: not through the
-  original handle, a clone, a partition or the parent (`busy`).
+  original handle, a clone, a partition or the parent (`busy`). If the system allows it, the host can
+  [withdraw a lease](#limiting-slow-subscribers) which isn't attached, using it is an error then.
 - **The storage stays with its owner.** The receiver owns the handle, not the
   memory. The owner can write again after the last handle derived from the lease
   is dropped. This is the pub-sub model.
@@ -129,7 +130,8 @@ components don't notice it. In the runtime it is the option `--lease=protect` (d
 - Readers keep their permanent mappings, only the writer pays.
 
 A receiver which needs the data for longer keeps its lease, or a clone of it. The contents, and the result of
-verifying them, stay valid until it drops the last one.
+verifying them, stay valid until it drops the last one. If the host may [withdraw](#limiting-slow-subscribers) leases this is only
+certain while it is attached.
 
 [`examples/boundary`](examples/boundary/src/main.rs) plays a faulty producer which writes to its buffer after publishing
 (`make run-boundary`). With `--detach=keep` alone the published data changes, with
@@ -166,19 +168,32 @@ runtime this is the option `--read-limit=N` (default: no limit).
 - The host counts attachments for each linear memory, so neither clones nor partitions help to get around the limit.
   Attaching the same block twice counts twice.
 
-The pool can then be planned: the sum of the limits of all subscribers, plus the buffers the publisher
-needs for itself. For messages nobody has attached yet see below.
+**Leases which aren't attached** keep the buffer locked as well, and the host can't count them for each component,
+because it doesn't see which component owns a handle. Instead it can withdraw them (option `--withdraw-leases`, default
+off), but only when the writer needs a buffer:
 
-[`examples/limit`](examples/limit/src/main.rs) has a pool of three buffers and a subscriber which never detaches
-(`make run-limit`). With a limit of two all messages are published, without it the fourth
-`allocate` waits forever.
+- The request is `released`, called with write access to the block. `allocate` does this if no buffer of the pool is
+  free, beginning with the one it handed out first. So nothing is withdrawn while there is a free
+  buffer, and then only the oldest message which isn't attached.
+- An attached block is never withdrawn, nobody loses memory they are using. The same is true for a buffer
+  the publisher has allocated but not published yet. If the subscriber detaches its block while the writer
+  waits, the writer gets it.
+- Everything derived from the lease (clones, partitions, other leases) is withdrawn as well. Using it fails with
+  `empty`, and `valid` is 0. It never shows the contents of the next message.
+- `released` of a read-only handle withdraws nothing, so a subscriber can't take messages away from others.
 
-**Not covered: leases which aren't attached.** A handle alone keeps the buffer locked as well. A subscriber which
-collects handles without attaching them still uses up the pool (feature `hoard` of the example). The
-host can't count them for each component, because it doesn't see which component owns a handle. Proposal: the
-host may withdraw a lease which isn't attached, and `attach` or `read` of it then fail. Nobody loses
-memory they are using, because only attached blocks have an address. But it weakens the guarantee that a
-lease stays valid until it is dropped, so this isn't decided yet.
+A receiver which has verified data keeps it attached until it is done, or works on a copy. After `detach` the
+next `attach` can fail, so code which attaches a lease again has to handle this. In generated code `Block::read` returns the error, but `Input::view`
+panics. This matters only if the owner waits for a buffer while it is lent to a call.
+
+With both options the pool can be planned: the sum of the limits of all subscribers, plus the buffers the
+publisher needs for itself, and it never waits longer than that. One buffer more for each message which should survive
+until the subscriber attaches it.
+
+[`examples/limit`](examples/limit/src/main.rs) has a pool of three buffers, and a subscriber which first keeps messages attached and then
+collects them without attaching (`make run-limit`). Without either of the options the fourth `allocate`
+waits forever. `examples/partition` and `examples/pool` check that the owner waits for every lease, so they fail with
+`--withdraw-leases`.
 
 ## Mixed criticality
 
@@ -216,7 +231,7 @@ flowchart LR
 | Reaches neighboring blocks in the same page or region | One pool per level, or page aligned partitions |
 | Sends malformed data | The receiver verifies it, and handles a failure as an error |
 | Keeps an attachment forever | A [limit](#limiting-slow-subscribers) on blocks attached for reading |
-| Keeps a lease without attaching it | Open, see [there](#limiting-slow-subscribers). Until then a copy at the boundary |
+| Keeps a lease without attaching it | The host [withdraws it](#limiting-slow-subscribers) when the writer needs a buffer |
 | Programs DMA to a wrong address | DMA bypasses the MPU and MMU mappings: the driver belongs to the highest level its DMA can reach, and stops a transfer before publishing the buffer |
 
 Software bounds checks alone aren't sufficient between levels. If all blocks are in one
@@ -234,9 +249,8 @@ memory, but it holds the blocks of everybody.
    disturbance as well, so bounds checks are the second line of defense, not the first.
 4. **The critical side never waits for the less critical one.** A less critical subscriber gets a
    [limit](#limiting-slow-subscribers) on the blocks it has attached for reading, and the pool is large enough for the
-   sum of all limits. A subscriber at its limit loses messages, the publisher doesn't wait. As long as
-   leases which aren't attached can't be withdrawn, data for a subscriber which might collect them has to
-   be copied into a pool of its level.
+   sum of all limits. Leases which aren't attached are withdrawn when the publisher needs the buffer. A subscriber which is
+   too slow loses messages, the publisher doesn't wait.
 5. **Budgets per level.** Pools, storage and handles are limited for each level, so that one
    level can't use up the memory of another.
 
@@ -259,8 +273,8 @@ memory, but it holds the blocks of everybody.
   components of the composition. Levels which have to survive each other need separate stores or processes.
 - **Native build:** no isolation at all.
 - **Limit for readers:** `--read-limit=N` is counted for each component, but N is the same for all of them.
-- **Missing:** choosing the mode and the limit for each component (`--detach`, `--lease` and `--read-limit` apply
-  to all), withdrawing leases which aren't attached, budgets for storage and handles, an `allocate` which doesn't wait, and any use of the MPU.
+- **Missing:** choosing the mode and the limit for each component (`--detach`, `--lease`, `--read-limit` and
+  `--withdraw-leases` apply to all), budgets for storage and handles, an `allocate` which doesn't wait, and any use of the MPU.
 
 ## Draft: a shared memory canonical option
 

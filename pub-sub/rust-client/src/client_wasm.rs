@@ -110,7 +110,8 @@ pub mod test {
                 Overlap,
                 /// create-partition: start+size exceeds the block, or size is 0
                 OutOfRange,
-                /// lease: there are no valid bytes to publish
+                /// lease: there are no valid bytes to publish,
+                /// attach, read and others: the host has withdrawn this lease (see released)
                 Empty,
             }
             impl Error {
@@ -665,6 +666,8 @@ pub mod test {
                 /// Wait until nothing prevents the owner from using this block again:
                 /// there is no attachment or lease of any part of it, and no partition
                 /// created from it. Somebody else can still be faster to attach it.
+                /// The host can withdraw leases which aren't attached to fulfil this, if
+                /// the handle has write access. Using such a lease fails with `empty`.
                 #[allow(async_fn_in_trait)]
                 pub async fn released(&self) -> () {
                     unsafe {

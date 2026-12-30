@@ -51,6 +51,8 @@ pub struct Storage {
     locks: std::sync::Mutex<Locks>,
     /// something was unlocked, or a partition is gone
     released: tokio::sync::Notify,
+    /// all partitions and leases, to find the leases to withdraw
+    blocks: std::sync::Mutex<Vec<std::sync::Weak<MyMemoryInner>>>,
 }
 
 impl Storage {
@@ -67,6 +69,7 @@ impl Storage {
             file,
             locks: Default::default(),
             released: Default::default(),
+            blocks: Default::default(),
         }
     }
 
@@ -121,11 +124,9 @@ enum Kind {
         parent: std::sync::Arc<MyMemoryInner>,
         start: u32,
     },
-    /// holds a read lock, keeps the parent (perhaps a lease, too) alive
-    Lease {
-        _parent: std::sync::Arc<MyMemoryInner>,
-        lock: u64,
-    },
+    /// holds a read lock, keeps the parent (perhaps a lease, too) alive.
+    /// `None` after the host has withdrawn it
+    Lease(std::sync::Mutex<Option<(std::sync::Arc<MyMemoryInner>, u64)>>),
 }
 
 /// a block, partition or lease, shared by all clones
@@ -141,6 +142,8 @@ pub struct MyMemoryInner {
     kind: Kind,
     /// ranges (start, size) of the live partitions of this block
     partitions: std::sync::Mutex<Vec<(u32, u32)>>,
+    /// number of handles the guests have, zero if only something derived from it is left
+    handles: std::sync::atomic::AtomicU32,
 }
 
 impl MyMemoryInner {
@@ -152,13 +155,78 @@ impl MyMemoryInner {
             valid: 0.into(),
             writable: true,
             kind: Kind::Root,
-            partitions: std::sync::Mutex::new(Vec::new()),
+            partitions: Default::default(),
+            handles: Default::default(),
         }
     }
 
     /// bytes between the page boundary at or below our start and our start
     fn interior(&self) -> u64 {
         self.offset % page_size()
+    }
+
+    fn parent(&self) -> Option<std::sync::Arc<MyMemoryInner>> {
+        match &self.kind {
+            Kind::Root => None,
+            Kind::Partition { parent, .. } => Some(std::sync::Arc::clone(parent)),
+            Kind::Lease(state) => (state.lock().unwrap().as_ref()).map(|s| s.0.clone()),
+        }
+    }
+
+    /// The host took back this lease, or the one it is a part of
+    fn withdrawn(&self) -> bool {
+        matches!(&self.kind, Kind::Lease(state) if state.lock().unwrap().is_none())
+            || self.parent().is_some_and(|p| p.withdrawn())
+    }
+
+    /// Is this derived from `other`, and if so: is there a lease in between (or is it one)?
+    fn derived_from(&self, other: &MyMemoryInner) -> Option<bool> {
+        let parent = self.parent()?;
+        let lease = matches!(self.kind, Kind::Lease(_));
+        if std::ptr::eq(&*parent, other) {
+            return Some(lease);
+        }
+        parent.derived_from(other).map(|l| l || lease)
+    }
+
+    /// The owner needs this block again: withdraw all of its leases, but only if nothing else is
+    /// in the way. Neither an attachment, nor a partition somebody can still write to or publish.
+    fn withdraw_leases(&self) {
+        if !self.writable {
+            return;
+        }
+        let blocks: Vec<_> = (self.storage.blocks.lock().unwrap().iter())
+            .filter_map(|b| b.upgrade())
+            .collect();
+        let mut leases = Vec::new();
+        for block in &blocks {
+            match block.derived_from(self) {
+                Some(false) if block.handles.load(std::sync::atomic::Ordering::Relaxed) > 0 => {
+                    return
+                }
+                Some(true) => {
+                    if let Kind::Lease(state) = &block.kind {
+                        leases.push(state);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ids: Vec<u64> = (leases.iter())
+            .filter_map(|l| l.lock().unwrap().as_ref().map(|s| s.1))
+            .collect();
+        let end = self.offset + self.size as u64;
+        if (self.storage.locks.lock().unwrap().ranges.iter())
+            .any(|l| l.start < end && self.offset < l.end && !ids.contains(&l.id))
+        {
+            return;
+        }
+        for lease in leases {
+            let state = lease.lock().unwrap().take();
+            if let Some((_parent, lock)) = state {
+                self.storage.unlock(lock);
+            }
+        }
     }
 }
 
@@ -176,7 +244,11 @@ impl Drop for MyMemoryInner {
                 self.storage.released.notify_waiters();
             }
             // the owner can write again
-            Kind::Lease { lock, .. } => self.storage.unlock(*lock),
+            Kind::Lease(state) => {
+                if let Some((_parent, lock)) = state.lock().unwrap().take() {
+                    self.storage.unlock(lock);
+                }
+            }
         }
     }
 }
@@ -198,6 +270,27 @@ pub struct MyMemory {
     inner: std::sync::Arc<MyMemoryInner>,
     // the attachments of this handle (not shared with clones), detach pops the last one
     attached: std::sync::Arc<std::sync::Mutex<Vec<Attached>>>,
+}
+
+impl MyMemory {
+    /// a handle for a guest, `dtor` is the counterpart
+    fn new(inner: std::sync::Arc<MyMemoryInner>) -> Self {
+        inner.handles.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        MyMemory {
+            inner,
+            attached: Default::default(),
+        }
+    }
+
+    /// the first handle of a new partition or lease
+    fn derived(inner: MyMemoryInner) -> Self {
+        let inner = std::sync::Arc::new(inner);
+        let mut blocks = inner.storage.blocks.lock().unwrap();
+        blocks.retain(|b| b.strong_count() > 0);
+        blocks.push(std::sync::Arc::downgrade(&inner));
+        drop(blocks);
+        Self::new(inner)
+    }
 }
 
 unsafe impl Send for MyMemory {}
@@ -459,6 +552,8 @@ struct Buffers {
     protect_leases: bool,
     /// how many blocks each guest (linear memory) can attach for reading at the same time
     read_limit: Option<usize>,
+    /// an owner waiting for its block gets it back if the leases aren't attached
+    withdraw_leases: bool,
     uses: u64,
 }
 
@@ -469,7 +564,12 @@ struct HostState {
 }
 
 impl HostState {
-    fn new(mode: DetachMode, protect_leases: bool, read_limit: Option<usize>) -> Self {
+    fn new(
+        mode: DetachMode,
+        protect_leases: bool,
+        read_limit: Option<usize>,
+        withdraw_leases: bool,
+    ) -> Self {
         let mut builder = WasiCtxBuilder::new();
         builder.inherit_stdio();
         Self {
@@ -480,6 +580,7 @@ impl HostState {
                 mode,
                 protect_leases,
                 read_limit,
+                withdraw_leases,
                 uses: 0,
             },
         }
@@ -674,10 +775,8 @@ mod myshm {
         (size,): (u32,),
     ) -> wasmtime::Result<(Resource<MyMemory>,)> {
         let view = ctx.data_mut();
-        Ok((view.table().push(MyMemory {
-            inner: std::sync::Arc::new(MyMemoryInner::new(size)),
-            attached: Default::default(),
-        })?,))
+        let block = MyMemory::new(std::sync::Arc::new(MyMemoryInner::new(size)));
+        Ok((view.table().push(block)?,))
     }
 
     /// undo one attachment
@@ -701,6 +800,10 @@ mod myshm {
         for att in pending {
             release(view.get_buffers(), &obj.inner, att, 0);
         }
+        if obj.inner.handles.fetch_sub(1, Ordering::Relaxed) == 1 {
+            // perhaps only leases are left, `released` can withdraw them
+            obj.inner.storage.released.notify_waiters();
+        }
         drop(obj);
         view.get_buffers().remove_stale();
         Ok(())
@@ -722,6 +825,9 @@ mod myshm {
         let write = flags.contains(AttachOptions::WRITE);
         if write && !inner.writable {
             return Ok((Err(Error::ReadOnly),));
+        }
+        if inner.withdrawn() {
+            return Ok((Err(Error::Empty),));
         }
         // Map the file from the page boundary at or below our start and cover start..start+size.
         // The bytes around an unaligned partition in these pages become visible as well
@@ -834,6 +940,9 @@ mod myshm {
         if write && !parent.writable {
             return Ok((Err(Error::ReadOnly),));
         }
+        if parent.withdrawn() {
+            return Ok((Err(Error::Empty),));
+        }
         let end = start as u64 + size as u64;
         if size == 0 || end > parent.size as u64 {
             return Ok((Err(Error::OutOfRange),));
@@ -855,12 +964,10 @@ mod myshm {
                 .into(),
             writable: write,
             kind: Kind::Partition { parent, start },
-            partitions: std::sync::Mutex::new(Vec::new()),
+            partitions: Default::default(),
+            handles: Default::default(),
         };
-        let res = view.table().push(MyMemory {
-            inner: std::sync::Arc::new(inner),
-            attached: Default::default(),
-        })?;
+        let res = view.table().push(MyMemory::derived(inner))?;
         Ok((Ok(res),))
     }
 
@@ -870,6 +977,9 @@ mod myshm {
     ) -> wasmtime::Result<(Result<Resource<MyMemory>, Error>,)> {
         let view = ctx.data_mut();
         let parent = std::sync::Arc::clone(&view.table().get(&objid).unwrap().inner);
+        if parent.withdrawn() {
+            return Ok((Err(Error::Empty),));
+        }
         let size = parent.valid.load(Ordering::Relaxed);
         // nobody can write to this range from here on
         let Some(lock) = parent.storage.lock(parent.offset, size.max(1), false, true) else {
@@ -886,31 +996,33 @@ mod myshm {
             size,
             valid: size.into(),
             writable: false,
-            kind: Kind::Lease {
-                _parent: parent,
-                lock,
-            },
-            partitions: std::sync::Mutex::new(Vec::new()),
+            kind: Kind::Lease(Some((parent, lock)).into()),
+            partitions: Default::default(),
+            handles: Default::default(),
         };
-        let res = view.table().push(MyMemory {
-            inner: std::sync::Arc::new(inner),
-            attached: Default::default(),
-        })?;
+        let res = view.table().push(MyMemory::derived(inner))?;
         Ok((Ok(res),))
     }
 
-    fn released<T: WasiView + IoView>(
+    fn released<T: WasiView + IoView + GetBuffers>(
         accessor: &Accessor<T>,
         (objid,): (Resource<MyMemory>,),
     ) -> Pin<Box<dyn Future<Output = wasmtime::Result<()>> + Send + '_>> {
         Box::pin(async move {
-            let inner = accessor.with(|mut access| {
-                let table = access.data_mut().table();
-                table.get(&objid).map(|m| std::sync::Arc::clone(&m.inner))
+            let (inner, withdraw) = accessor.with(|mut access| {
+                let view = access.data_mut();
+                let withdraw = view.get_buffers().withdraw_leases;
+                (view.table().get(&objid)).map(|m| (std::sync::Arc::clone(&m.inner), withdraw))
             })?;
             loop {
                 // before the check, so that nothing gets missed
                 let changed = inner.storage.released.notified();
+                if withdraw {
+                    inner.withdraw_leases();
+                }
+                if inner.withdrawn() {
+                    return Ok(());
+                }
                 if inner.partitions.lock().unwrap().is_empty()
                     && !inner.storage.is_locked(inner.offset, inner.size)
                 {
@@ -931,7 +1043,10 @@ mod myshm {
         let keep = buffers.mode != DetachMode::Strict;
         let can_attach = buffers.read_limit != Some(0);
         let inner = &ctx.data_mut().table().get(&objid).unwrap().inner;
-        let valid = inner.valid.load(Ordering::Relaxed);
+        let valid = match inner.withdrawn() {
+            true => 0,
+            false => inner.valid.load(Ordering::Relaxed),
+        };
         Ok((BlockLayout {
             size: inner.size,
             valid,
@@ -946,6 +1061,9 @@ mod myshm {
         (objid, dest): (Resource<MyMemory>, WrappedArea),
     ) -> wasmtime::Result<(Result<(), Error>,)> {
         let inner = std::sync::Arc::clone(&ctx.data_mut().table().get(&objid).unwrap().inner);
+        if inner.withdrawn() {
+            return Ok((Err(Error::Empty),));
+        }
         let valid = inner.valid.load(Ordering::Relaxed);
         if dest.size < valid {
             return Ok((Err(Error::WrongSize),));
@@ -991,10 +1109,7 @@ mod myshm {
         let view = ctx.data_mut();
         let obj = view.table().get(&objid).unwrap();
         // same block (rights, attach state), but its own attachments
-        let obj2 = MyMemory {
-            attached: Default::default(),
-            inner: std::sync::Arc::clone(&obj.inner),
-        };
+        let obj2 = MyMemory::new(std::sync::Arc::clone(&obj.inner));
         let res = view.table().push(obj2)?;
         Ok((res,))
     }
@@ -1043,6 +1158,7 @@ fn main() -> anyhow::Result<()> {
         let mut mode = DetachMode::Strict;
         let mut protect_leases = false;
         let mut read_limit = None;
+        let mut withdraw_leases = false;
         for arg in std::env::args().skip(1) {
             match arg.as_str() {
                 "--detach=strict" => mode = DetachMode::Strict,
@@ -1050,6 +1166,7 @@ fn main() -> anyhow::Result<()> {
                 "--detach=alternate" => mode = DetachMode::Alternate(false),
                 "--lease=trust" => protect_leases = false,
                 "--lease=protect" => protect_leases = true,
+                "--withdraw-leases" => withdraw_leases = true,
                 option if option.starts_with("--read-limit=") => {
                     read_limit = Some(option["--read-limit=".len()..].parse()?)
                 }
@@ -1057,7 +1174,7 @@ fn main() -> anyhow::Result<()> {
                 _ => wasm_module_path = arg,
             }
         }
-        let mut store = Store::new(&engine, HostState::new(mode, protect_leases, read_limit));
+        let mut store = Store::new(&engine, HostState::new(mode, protect_leases, read_limit, withdraw_leases));
         let component = Component::from_file(&engine, &wasm_module_path)
             .map_err(|e| e.context(format!("loading {wasm_module_path}")))?;
 
