@@ -1,15 +1,17 @@
 // node synth-test.mjs : runs consumer.wat, lowered and compiled by synth, in QEMU and compares it with V8.
 // Needs synth (or $SYNTH), arm-linux-gnueabihf-{gcc,objcopy} and qemu-arm. Emulated only, not the board: the harness
 // is a Linux program, so QEMU runs an A-profile CPU, which has the same Thumb-2 instructions.
+// BOARD=1 node synth-test.mjs : the same calls on an STM32F429I-DISC1 instead (needs probe-rs). This OVERWRITES its firmware!
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { assemble } from './wat.mjs';
 import { lower, viewTypes, layouts, verifyBlock, descriptor } from './gcview.mjs';
 
-const SYNTH = process.env.SYNTH ?? 'synth', CPU = process.env.QEMU_CPU ?? 'max';
+const SYNTH = process.env.SYNTH ?? 'synth', CPU = process.env.QEMU_CPU ?? 'max', BOARD = !!process.env.BOARD;
 const wat = readFileSync(new URL('consumer.wat', import.meta.url), 'utf8'), gc = assemble(wat), types = viewTypes(gc), READINGS = 3;
 const TYPES = wat.slice(wat.indexOf('(type $string'), wat.indexOf('(memory 1)'));
 const FN = ['count', 'sum_samples', 'hottest', 'name_len', 'name_byte', 'time', 'door'];
@@ -80,6 +82,27 @@ int main(void) {
   }
 }`;
 
+// The input and the expected results are in flash, the board compares them.
+function onBoard(name, p, input, want, measure) {
+  const words = a => Buffer.from(new Uint32Array(a).buffer);
+  writeFileSync(p('input.bin'), Buffer.concat([...input, words([0xffffffff])]));
+  writeFileSync(p('want.bin'), words(want.flatMap(([w]) => w === 'trap' ? [0, 0, 1] : [Number(w & 0xffffffffn), Number(w >> 32n), 0])));
+  let bench = Buffer.alloc(0);
+  if (measure) { // 8 readings with 12 samples each
+    const v = Array.from({ length: 8 }, (_, i) => [[116, 101, 109, 112, 48 + i], 1e6 * i, 20 + i, i & 1, Array.from({ length: 12 }, (_, j) => i * 100 + j)]);
+    const b = flat(v, 4, true); bench = Buffer.concat([words([...descriptor(b.buffer, 0, 4), b.length, 0]), b]);
+  }
+  writeFileSync(p('bench.bin'), bench);
+  const src = f => fileURLToPath(new URL('board/' + f, import.meta.url));
+  execFileSync('arm-linux-gnueabihf-gcc', ['-nostdlib', '-static', '-no-pie', '-mthumb', '-mcpu=cortex-m4', '-mfpu=fpv4-sp-d16', '-mfloat-abi=hard', '-O2', '-ffreestanding',
+    '-fno-tree-loop-distribute-patterns', '-fno-stack-protector', '-fno-pic', '-Wl,--build-id=none', '-Wa,-I' + dir, '-T', src('board.ld'), src('board.c'), p('m.o'), '-lgcc', '-o', p('board.elf')]);
+  const q = spawnSync('probe-rs', ['run', '--chip', 'STM32F429ZITx', '--no-catch-hardfault', p('board.elf')], { encoding: 'utf8', timeout: 60000 });
+  const done = q.stdout.match(/done calls (\d+) traps (\d+) differences (\d+)/), ok = done && +done[1] === want.length && done[3] === '0';
+  console.log(`${name}: ` + (done ? `${done[1]} calls on the board (${done[2]} traps), ${done[3]} differences` : `no result from the board: ${q.error ?? q.stderr.slice(-600)}`));
+  for (const l of q.stdout.split('\n')) if (/^ {2}call|^bench|harness/.test(l)) console.log('  ' + l.trim());
+  return ok;
+}
+
 const dir = process.env.WORK ?? join(tmpdir(), 'gcview-synth-test'); mkdirSync(dir, { recursive: true });
 let failed = 0;
 for (const bounds of ['none', 'software']) for (const index of [1, 2, 4]) for (const pad of [true, false]) {
@@ -88,11 +111,11 @@ for (const bounds of ['none', 'software']) for (const index of [1, 2, 4]) for (c
   const s = spawnSync(SYNTH, ['compile', p('m.wasm'), '--target', 'cortex-m4f', '--relocatable', '--all-exports', '--safety-bounds', bounds, '-o', p('m.o')], { encoding: 'utf8' });
   const skipped = (s.stdout + s.stderr).match(/skipping function.*/g); if (s.status || skipped) { console.log(`${name}: synth failed\n${skipped?.join('\n') ?? s.stderr}`); failed++; continue; }
   execFileSync('arm-linux-gnueabihf-objcopy', ['-R', '.ARM.attributes', ...FN.flatMap(f => ['--redefine-sym', `${f}=w_${f}`]), p('m.o')]);
-  execFileSync('arm-linux-gnueabihf-gcc', ['-static', '-no-pie', '-mthumb', '-march=armv7-a+fp', '-O1', '-w', p('h.c'), p('m.o'), '-o', p('t')]);
+  if (!BOARD) execFileSync('arm-linux-gnueabihf-gcc', ['-static', '-no-pie', '-mthumb', '-march=armv7-a+fp', '-O1', '-w', p('h.c'), p('m.o'), '-o', p('t')]);
   const x = run(low), mem = new Uint8Array(x.blocks.buffer), real = run(gc), input = [], want = [];
   const ref = (b, at) => { mem.fill(0xee); mem.set(b, at); return descriptor(x.blocks.buffer, at, index); };
   const u32 = (...a) => input.push(Buffer.from(new Uint32Array(a).buffer));
-  const add = (b, at, calls) => { mem.fill(0xee); mem.set(b, at); u32(at, b.length); input.push(Buffer.from(b)); u32(calls.length); for (const [f, ...a] of calls) { u32(f, ...a); want.push([attempt(() => { const r = x[FN[f]](...a); return typeof r === 'bigint' ? r : r >>> 0; }), FN[f], a]); } };
+  const add = (b, at, calls) => { mem.fill(0xee); mem.set(b, at); u32(at, b.length); input.push(Buffer.from(b)); if (BOARD) input.push(Buffer.alloc(-b.length & 3)); u32(calls.length); for (const [f, ...a] of calls) { u32(f, ...a); want.push([attempt(() => { const r = x[FN[f]](...a); return typeof r === 'bigint' ? r : r >>> 0; }), FN[f], a]); } };
   for (let n = 0; n < 60; n++) {
     const v = Array.from({ length: rnd(index === 1 ? 4 : 9) }, () => reading(index === 1)), b = flat(v, index, pad);
     assert(verifyBlock(types, READINGS, b, 0, index, pad));
@@ -106,6 +129,7 @@ for (const bounds of ['none', 'software']) for (const index of [1, 2, 4]) for (c
     const at = pad ? Math.floor((65536 - b.length) / 8) * 8 : 65536 - b.length, l = ref(b, at), bad = [l, [l[0], l[1] + 9], [65535, 4], [65536, 4], [0x7fffffff, 4], [0xfffffff8, 4], [0xffffffff, 4]][rnd(7)];
     add(b, at, [[0, ...bad, 0, 0], ...(index === 4 ? [] : [[1, ...bad, 0, 0]]), [3, ...bad, 0, 0], [5, ...bad, 1, 0], [6, ...bad, 0, 0], [4, ...bad, 0, rnd(4)]]);
   }
+  if (BOARD) { if (!onBoard(name, p, input, want, index === 4 && pad)) failed++; continue; }
   const q = spawnSync('qemu-arm', ['-cpu', CPU, p('t')], { input: Buffer.concat(input), maxBuffer: 1 << 28 }), got = q.stdout.toString().trim().split('\n');
   const bad = want.map((w, i) => [w, got[i] === undefined ? 'missing' : got[i].length === 16 ? BigInt('0x' + got[i]) : got[i]]).filter(([w, g]) => w[0] !== g);
   if (bad.length) failed++;

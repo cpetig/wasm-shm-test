@@ -62,7 +62,29 @@ read out of bounds.
 `synth-test.mjs` compiles the lowered module with synth and runs the Thumb-2 code in QEMU: 33,313
 calls give the same results and traps as V8, for all three index widths, aligned and unaligned data,
 `--safety-bounds none` and `software`. With `software` this includes corrupted blocks and wild
-references. **Not tested: meld, the board.**
+references. **Not tested: meld.**
+
+The same 33,313 calls (10,078 of them trap) give the same results on an STM32F429I-DISC1, 2026-12-30, synth 0.92.2:
+`BOARD=1 node synth-test.mjs`. It overwrites the firmware of the board, so save it before:
+`probe-rs read --chip STM32F429ZITx -f binary -o backup.bin b32 0x08000000 524288`.
+
+Cycles for a list of 8 readings with 12 samples each (504 bytes, 32 bit indexes, aligned), at 16 MHz without
+flash wait states. The numbers for wasm include the call through the trampoline which sets R9 to R11, about 60 cycles. C is
+`board.c`, reading the same block with `gcc -O2`:
+
+| | synth, `none` | synth, `software` | C |
+|---|---|---|---|
+| `count` (does nothing) | 65 | 65 | 19 |
+| `sum_samples`, 96 samples | 5364 | 6284 | 692 |
+| `hottest`, 8 readings | 818 | 898 | 137 |
+| `name_len` | 139 | 153 | 25 |
+| `name_byte` | 162 | 182 | 38 |
+| `time` | 98 | 104 | 25 |
+| `door` | 91 | 99 | 25 |
+
+Copying the block takes 912 cycles. The view needs no copy, but loops are about 6 to 9 times slower than C. This comes from
+synth's code: locals stay on the stack and are loaded again for each use, and every comparison is first stored as 0 or 1. The
+pass adds one check of the index per element, which `sum_samples` has already done itself.
 
 **Known defect:** the pass treats every `(array T)` as a pair. Bounded and fixed-length lists have
 the same GC type but another layout, so they would be read incorrectly.
@@ -113,7 +135,7 @@ With `none` there is no protection at all, so only verified blocks and trusted r
    aligned while writing. Still open: zeroing the padding.
 5. Lower the GC instructions directly in synth, using the pass as the reference in a differential
    test. A reference can be an ordinary i32 value: no stack maps, no barriers.
-6. Measure on the board against the `p3` path, which pays for lists and records today.
+6. Measured on the board (see above), but not yet against the `p3` path, which pays for lists and records today.
 
 Later: variants, options, writing (`struct.new`, `array.new*`), porting the pass to Rust
 (`wasmparser`, `wasm-encoder`).
@@ -124,7 +146,7 @@ Later: variants, options, writing (`struct.new`, `array.new*`), porting the pass
   accepts only non-null references.
 - **CCM:** DMA can't reach it, and the linear memory is there now. Blocks for DMA go to SRAM or SDRAM.
 - **Unaligned data:** `LDRD` and `VLDR` fault on the M4. synth ignores the alignment hint, the objects with
-  and without `--unaligned` are identical, but this is safe today: it reads linear memory
+  and without `--unaligned` are identical, but this is safe today (also tested on the board): it reads linear memory
   only with `LDR`, `LDRH` and `LDRB` (an `i64` or `f64` as two words, an `f32` through a core register) and uses `VLDR`
   only for its stack. The core must allow unaligned access (`CCR.UNALIGN_TRP` = 0, the reset value). A
   future optimization in synth could break this, so keep `synth-test.mjs` or an upstream test for it.
