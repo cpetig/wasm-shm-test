@@ -44,5 +44,5 @@ i32 as the reference, so calls from another component need the same care.
 
 ## Files
 
-`gcview.mjs` pass and verifier, `consumer.wat` example, `test.mjs` tests, `wat.mjs` a tiny assembler
-used only by the tests.
+`gcview.mjs` pass and verifier, `consumer.wat` example, `test.mjs` tests, `synth-test.mjs` the same example
+compiled by synth and run in QEMU, `wat.mjs` a tiny assembler used only by the tests.
