@@ -12,7 +12,7 @@ EX := examples/target/wasm32-wasip3/debug
 EXR := examples/target/wasm32-wasip3/release
 NATIVE := --no-default-features -F symmetric
 
-.PHONY: all runtime minimal pub-sub complex partition boundary pool limit typed run-minimal run-pub-sub run-complex run-partition run-boundary run-pool run-limit run-typed bench native run-native clean
+.PHONY: all runtime minimal pub-sub complex partition boundary pool limit typed run-minimal run-pub-sub run-complex run-partition run-boundary run-pool run-limit run-typed bench native run-native test test-wasm test-native clean
 
 all: runtime minimal pub-sub complex partition boundary pool limit typed
 
@@ -99,6 +99,16 @@ run-native:
 	cd examples && cargo run --target-dir target/native -p starter $(NATIVE)
 	cd examples && cargo run --target-dir target/native -p partition $(NATIVE)
 	cd examples && cargo run --target-dir target/native -p pool $(NATIVE)
+
+# all examples in all modes of the host, and gcview (needs Node 22+)
+test: test-wasm test-native
+
+test-wasm: all
+	cd examples && cargo build --target wasm32-wasip3 -p boundary --features trap --target-dir target/trap
+	./test.sh
+
+test-native: native
+	$(MAKE) run-native
 
 clean:
 	cd runtime && cargo clean

@@ -10,3 +10,7 @@ tokio = "1.47.1"
 wasmtime = { git = "https://github.com/bytecodealliance/wasmtime.git", branch = "release-46.0.0" }
 wasmtime-wasi = { git = "https://github.com/bytecodealliance/wasmtime.git", branch = "release-46.0.0", features = ["p3"] }
 wasmtime-wasi-io = { git = "https://github.com/bytecodealliance/wasmtime.git", branch = "release-46.0.0" }
+
+# wasmtime compiles the component at each start, this is very slow without optimization
+[profile.dev.package."*"]
+opt-level = 2

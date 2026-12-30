@@ -278,7 +278,7 @@ cd pub-sub && cargo run -p subscriber --no-default-features -F symmetric
 cd examples && cargo run -p starter --no-default-features -F symmetric
 ```
 
-or `make native` / `make run-native`. Use `cargo run`: it sets the library path
+or `make native` / `make run-native`. `make test` runs all examples in every mode of the host, and natively. Use `cargo run`: it sets the library path
 for the shared libraries, while running a binary directly needs
 `LD_LIBRARY_PATH`.
 

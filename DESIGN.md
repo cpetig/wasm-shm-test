@@ -270,7 +270,7 @@ memory, but it holds the blocks of everybody.
 - **Permanent mode:** a former writer can still change published data, unless leases are protected
   (`--lease=protect`).
 - **A trap ends everything:** writing to a read-only mapping traps. wasmtime then stops the whole store, so all
-  components of the composition. Levels which have to survive each other need separate stores or processes.
+  components of the composition. Levels which have to survive each other need separate processes.
 - **Native build:** no isolation at all.
 - **Limit for readers:** `--read-limit=N` is counted for each component, but N is the same for all of them.
 - **Missing:** choosing the mode and the limit for each component (`--detach`, `--lease`, `--read-limit` and
