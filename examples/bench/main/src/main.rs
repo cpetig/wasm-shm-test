@@ -1,4 +1,4 @@
-//! Compares the ways to access and pass data, run by `make bench` for each `--detach` mode.
+//! Compares the ways to access and pass data, run by `make bench` for several mapping modes.
 //! All numbers are microseconds, the median of several batches.
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -77,6 +77,28 @@ fn main() {
             black_box(sum(black_box(&copy)));
         });
         println!("{size:8} | {empty:11.2} | {attached:12.2} | {read:10.2} | {only:8.2}");
+    }
+
+    println!("publish: attach, write all of it, detach, lease (and read the lease)");
+    println!("    size | publish | publish + attach + sum");
+    for shift in [6, 12, 14, 16, 18, 20] {
+        let size = 1u32 << shift;
+        let count = size as usize / 8;
+        let block = MemoryBlock::new(size);
+        let publish = || {
+            let data = attach(&block, AttachOptions::WRITE);
+            unsafe { std::slice::from_raw_parts_mut(data, count) }.fill(black_box(3));
+            block.detach(size);
+            block.lease().unwrap()
+        };
+        let only = measure(|| drop(publish()));
+        let read = measure(|| {
+            let lease = publish();
+            let data = attach(&lease, AttachOptions::SHARED);
+            black_box(sum(unsafe { std::slice::from_raw_parts(data, count) }));
+            lease.detach(0);
+        });
+        println!("{size:8} | {only:7.2} | {read:10.2}");
     }
 
     println!("create a list, call another component which reads it:");

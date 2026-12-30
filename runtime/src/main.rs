@@ -22,12 +22,20 @@ fn page_size() -> u64 {
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
 }
 
+/// do both ranges touch a common page?
+fn same_pages(start1: u64, end1: u64, start2: u64, end2: u64) -> bool {
+    let page = page_size();
+    start1 / page * page < end2.next_multiple_of(page)
+        && start2 / page * page < end1.next_multiple_of(page)
+}
+
 /// a locked byte range of a storage: an attachment or a lease
 struct RangeLock {
     id: u64,
     start: u64,
     end: u64,
     write: bool,
+    lease: bool,
 }
 
 #[derive(Default)]
@@ -63,7 +71,7 @@ impl Storage {
     }
 
     /// `None` if a part of the range is locked in a conflicting way
-    fn lock(&self, start: u64, size: u32, write: bool) -> Option<u64> {
+    fn lock(&self, start: u64, size: u32, write: bool, lease: bool) -> Option<u64> {
         let end = start + size as u64;
         let mut locks = self.locks.lock().unwrap();
         if (locks.ranges.iter()).any(|l| l.start < end && start < l.end && (write || l.write)) {
@@ -76,6 +84,7 @@ impl Storage {
             start,
             end,
             write,
+            lease,
         });
         Some(id)
     }
@@ -83,6 +92,13 @@ impl Storage {
     fn unlock(&self, id: u64) {
         self.locks.lock().unwrap().ranges.retain(|l| l.id != id);
         self.released.notify_waiters();
+    }
+
+    /// Is a lease in one of these pages?
+    fn has_lease(&self, file_off: u64, len: u32) -> bool {
+        let locks = self.locks.lock().unwrap();
+        (locks.ranges.iter())
+            .any(|l| l.lease && same_pages(l.start, l.end, file_off, file_off + len as u64))
     }
 
     fn is_locked(&self, start: u64, size: u32) -> bool {
@@ -200,6 +216,8 @@ struct Piece {
     write: bool,
     /// false: kept for the next `attach`
     attached: bool,
+    /// attached for writing, a read attachment can use a writable mapping as well
+    writing: bool,
     last_use: u64,
 }
 
@@ -275,6 +293,7 @@ impl Buffers {
             });
             if let Some(piece) = idle {
                 piece.attached = true;
+                piece.writing = write;
                 piece.last_use = self.uses;
                 let addr = region.addr + piece.off + (file_off - piece.file_off) as u32;
                 return Ok((index, piece.off, addr));
@@ -322,6 +341,7 @@ impl Buffers {
             file_off,
             write,
             attached: true,
+            writing: write,
             last_use: self.uses,
         });
         Ok((index, off, region.addr + off))
@@ -338,10 +358,52 @@ impl Buffers {
         };
         let region = &mut self.regions.get_mut(&att.linear).unwrap()[att.region];
         let index = (region.used.iter().position(|p| p.off == att.region_off)).unwrap();
-        if keep {
+        // a neighbor in the same page can be leased meanwhile
+        let piece = &region.used[index];
+        let exposed = self.protect_leases
+            && piece.write
+            && (piece.storage.upgrade()).is_some_and(|s| s.has_lease(piece.file_off, piece.len));
+        if keep && !exposed {
             region.used[index].attached = false;
         } else {
             region.unmap(att.linear.0.cast::<u8>().cast_mut(), index);
+        }
+    }
+
+    /// These bytes got leased: remove all writable mappings of their pages, so that the
+    /// contents don't depend on the behaviour of a former writer. An attachment for
+    /// writing (of a neighbor in the same page) has to stay, `detach` removes it.
+    fn protect(&mut self, storage: &std::sync::Arc<Storage>, start: u64, size: u32) {
+        if !self.protect_leases {
+            return;
+        }
+        for (linear, regions) in self.regions.iter_mut() {
+            let base = linear.0.cast::<u8>().cast_mut();
+            for region in regions.iter_mut() {
+                for i in (0..region.used.len()).rev() {
+                    let piece = &mut region.used[i];
+                    let end = piece.file_off + piece.len as u64;
+                    if !piece.write
+                        || piece.writing && piece.attached
+                        || !std::ptr::eq(piece.storage.as_ptr(), std::sync::Arc::as_ptr(storage))
+                        || !same_pages(piece.file_off, end, start, start + size as u64)
+                    {
+                        continue;
+                    }
+                    if piece.attached {
+                        // in use by a reader
+                        let addr = region.addr as usize + piece.off as usize;
+                        let res = unsafe {
+                            let addr = base.byte_add(addr).cast();
+                            libc::mprotect(addr, piece.len as usize, libc::PROT_READ)
+                        };
+                        assert_eq!(res, 0);
+                        piece.write = false;
+                    } else {
+                        region.unmap(base, i);
+                    }
+                }
+            }
         }
     }
 
@@ -384,6 +446,8 @@ enum DetachMode {
 struct Buffers {
     regions: HashMap<MemoryId, Vec<Mapping>>,
     mode: DetachMode,
+    /// `lease` removes writable mappings, whatever `mode` says
+    protect_leases: bool,
     uses: u64,
 }
 
@@ -394,7 +458,7 @@ struct HostState {
 }
 
 impl HostState {
-    fn new(mode: DetachMode) -> Self {
+    fn new(mode: DetachMode, protect_leases: bool) -> Self {
         let mut builder = WasiCtxBuilder::new();
         builder.inherit_stdio();
         Self {
@@ -403,6 +467,7 @@ impl HostState {
             buffers: Buffers {
                 regions: HashMap::new(),
                 mode,
+                protect_leases,
                 uses: 0,
             },
         }
@@ -655,7 +720,7 @@ mod myshm {
         let file_off = inner.offset - interior;
 
         // rw is exclusive, ro is shared
-        let Some(lock) = inner.storage.lock(inner.offset, inner.size, write) else {
+        let Some(lock) = inner.storage.lock(inner.offset, inner.size, write, false) else {
             return Ok((Err(Error::Busy),));
         };
         let linear_id = MemoryId(linear.0.cast());
@@ -787,7 +852,7 @@ mod myshm {
         Ok((Ok(res),))
     }
 
-    fn lease<T: WasiView + IoView>(
+    fn lease<T: WasiView + IoView + GetBuffers>(
         mut ctx: StoreContextMut<'_, T>,
         (objid,): (Resource<MyMemory>,),
     ) -> wasmtime::Result<(Result<Resource<MyMemory>, Error>,)> {
@@ -795,13 +860,14 @@ mod myshm {
         let parent = std::sync::Arc::clone(&view.table().get(&objid).unwrap().inner);
         let size = parent.valid.load(Ordering::Relaxed);
         // nobody can write to this range from here on
-        let Some(lock) = parent.storage.lock(parent.offset, size.max(1), false) else {
+        let Some(lock) = parent.storage.lock(parent.offset, size.max(1), false, true) else {
             return Ok((Err(Error::Busy),));
         };
         if size == 0 {
             parent.storage.unlock(lock);
             return Ok((Err(Error::Empty),));
         }
+        (view.get_buffers()).protect(&parent.storage, parent.offset, size);
         let inner = MyMemoryInner {
             storage: std::sync::Arc::clone(&parent.storage),
             offset: parent.offset,
@@ -870,7 +936,7 @@ mod myshm {
         if dest.size < valid {
             return Ok((Err(Error::WrongSize),));
         }
-        let Some(lock) = inner.storage.lock(inner.offset, inner.size, false) else {
+        let Some(lock) = inner.storage.lock(inner.offset, inner.size, false, false) else {
             return Ok((Err(Error::Busy),));
         };
         // Linux: coherent with the shared mappings of the file.
@@ -961,16 +1027,19 @@ fn main() -> anyhow::Result<()> {
         // the composed component to run, see README
         let mut wasm_module_path = "combined.wasm".to_string();
         let mut mode = DetachMode::Strict;
+        let mut protect_leases = false;
         for arg in std::env::args().skip(1) {
             match arg.as_str() {
                 "--detach=strict" => mode = DetachMode::Strict,
                 "--detach=keep" => mode = DetachMode::Keep,
                 "--detach=alternate" => mode = DetachMode::Alternate(false),
+                "--lease=trust" => protect_leases = false,
+                "--lease=protect" => protect_leases = true,
                 option if option.starts_with("--") => anyhow::bail!("unknown option {option}"),
                 _ => wasm_module_path = arg,
             }
         }
-        let mut store = Store::new(&engine, HostState::new(mode));
+        let mut store = Store::new(&engine, HostState::new(mode, protect_leases));
         let component = Component::from_file(&engine, &wasm_module_path)
             .map_err(|e| e.context(format!("loading {wasm_module_path}")))?;
 

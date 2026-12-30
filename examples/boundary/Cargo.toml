@@ -1,0 +1,13 @@
+[package]
+name = "boundary"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+wasm-shm = { workspace = true }
+
+[features]
+default = ["canonical"]
+canonical = ["wasm-shm/canonical"]
+# finish with a write which has to trap
+trap = []

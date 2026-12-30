@@ -4,13 +4,15 @@
 RUNTIME := runtime/target/debug/runtime
 # what the host does at detach: --detach=strict (default), keep or alternate, see DESIGN.md
 DETACH :=
+# --lease=protect removes writable mappings of published data, whatever DETACH says
+LEASE :=
 EX := examples/target/wasm32-wasip3/debug
 EXR := examples/target/wasm32-wasip3/release
 NATIVE := --no-default-features -F symmetric
 
-.PHONY: all runtime minimal pub-sub complex partition pool typed run-minimal run-pub-sub run-complex run-partition run-pool run-typed bench native run-native clean
+.PHONY: all runtime minimal pub-sub complex partition boundary pool typed run-minimal run-pub-sub run-complex run-partition run-boundary run-pool run-typed bench native run-native clean
 
-all: runtime minimal pub-sub complex partition pool typed
+all: runtime minimal pub-sub complex partition boundary pool typed
 
 runtime:
 	cd runtime && cargo build
@@ -29,6 +31,10 @@ complex: pub-sub
 partition:
 	cd examples && cargo build --target wasm32-wasip3 -p partition
 
+# a faulty producer tries to change published data
+boundary:
+	cd examples && cargo build --target wasm32-wasip3 -p boundary
+
 # a publisher recycling its buffers, composed with the pub-sub component
 # (validation is skipped: it exports async wasi:cli/run)
 pool: pub-sub
@@ -42,22 +48,27 @@ typed:
 	wasm-tools compose --skip-validation -o $(EX)/typed.wasm $(EX)/typed-main.wasm -d $(EX)/filter.wasm
 
 run-minimal: runtime minimal
-	$(RUNTIME) $(DETACH) $(EX)/minimal.wasm
+	$(RUNTIME) $(DETACH) $(LEASE) $(EX)/minimal.wasm
 
 run-pub-sub: runtime pub-sub
-	$(RUNTIME) $(DETACH) pub-sub/target/wasm32-wasip3/debug/combined.wasm
+	$(RUNTIME) $(DETACH) $(LEASE) pub-sub/target/wasm32-wasip3/debug/combined.wasm
 
 run-complex: runtime complex
-	$(RUNTIME) $(DETACH) $(EX)/complex.wasm
+	$(RUNTIME) $(DETACH) $(LEASE) $(EX)/complex.wasm
 
 run-partition: runtime partition
-	$(RUNTIME) $(DETACH) $(EX)/partition.wasm
+	$(RUNTIME) $(DETACH) $(LEASE) $(EX)/partition.wasm
+
+run-boundary: runtime boundary
+	$(RUNTIME) --detach=strict $(EX)/boundary.wasm
+	$(RUNTIME) --detach=keep --lease=protect $(EX)/boundary.wasm
+	$(RUNTIME) --detach=alternate --lease=protect $(EX)/boundary.wasm
 
 run-pool: runtime pool
-	$(RUNTIME) $(DETACH) $(EX)/pool-composed.wasm
+	$(RUNTIME) $(DETACH) $(LEASE) $(EX)/pool-composed.wasm
 
 run-typed: runtime typed
-	$(RUNTIME) $(DETACH) $(EX)/typed.wasm
+	$(RUNTIME) $(DETACH) $(LEASE) $(EX)/typed.wasm
 
 # compares attaching, reading and the copying ABI for both ways to detach (optimized build)
 bench:
@@ -66,6 +77,7 @@ bench:
 	wasm-tools compose --skip-validation -o $(EXR)/bench.wasm $(EXR)/bench-main.wasm -d $(EXR)/callee.wasm
 	runtime/target/release/runtime --detach=strict $(EXR)/bench.wasm
 	runtime/target/release/runtime --detach=keep $(EXR)/bench.wasm
+	runtime/target/release/runtime --detach=keep --lease=protect $(EXR)/bench.wasm
 
 # native build option: shared libraries using the symmetric ABI, no wasm runtime involved
 native:

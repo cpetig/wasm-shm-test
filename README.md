@@ -114,6 +114,7 @@ The examples build on each other:
 | 2 | [`pub-sub`](pub-sub) | a publisher/subscriber component built *on top of* the primitives: blocks travel over `stream<memory-block>` to several subscribers (zero copy fan-out) |
 | 3 | [`examples/complex`](examples/complex) | structured data: a `list<string>` built mostly in place with [flat data types](https://github.com/cpetig/flat-types-rust), read by two subscribers without any copy after construction |
 | 4 | [`examples/partition`](examples/partition/src/main.rs) | the partition and rights rules, one checked step at a time (overlap, read-only, `busy`, nesting, lifetime) |
+| 4b | [`examples/boundary`](examples/boundary/src/main.rs) | a faulty producer can't change data it has published, if the host protects leases (`make run-boundary`) |
 | 5 | [`examples/typed`](examples/typed) | ordinary WIT with lists, strings and records, passed in shared memory by [generated code](#generating-code-the-shared_memory-option) |
 | 6 | [`examples/pool`](examples/pool/src/main.rs) | a publisher recycling its buffers: leases, waiting for subscribers, forwarding existing data |
 | 7 | [`examples/bench`](examples/bench) | attaching, reading and the copying ABI compared (`make bench`) |
@@ -291,7 +292,8 @@ This is a proof of concept. **Don't use the runtime in production.**
 - `runtime --detach=keep` leaves blocks accessible after `detach`. This is much
   faster, but only correct components are kept from interfering with each other
   ([details](DESIGN.md#strict-or-permanent-mappings)). With make:
-  `make run-typed DETACH=--detach=keep`.
+  `make run-typed DETACH=--detach=keep`. Adding `--lease=protect` (`LEASE=--lease=protect`) keeps published data safe
+  from a faulty producer ([details](DESIGN.md#protected-leases)).
 - On wasm, a partition that doesn't start or end on a page boundary also
   makes the neighboring bytes in those pages visible to whoever attaches it.
 - Mapping replaces the pages of the donated region. Whatever the guest stored

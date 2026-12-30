@@ -50,7 +50,7 @@ Proposed by Claude, not yet confirmed by Christof:
 
 Moved to [`../DESIGN.md`](../DESIGN.md#mixed-criticality). For compiled views it means: `--safety-bounds software`
 isn't enough between levels, because `blocks` holds the blocks of all components, and a block from a less
-critical producer is frozen first, then verified, then read.
+critical producer has to be a protected lease first, is then verified, then read.
 
 ## Code in this bundle
 
@@ -144,7 +144,8 @@ Later: variants, options, writing (`struct.new`, `array.new*`), porting the pass
   now requires reusing immutable GC objects if both sides use the GC ABI, the string encoding
   matches (only relevant if the type contains strings) and the type contains no handles, streams, futures or
   error contexts. An outer object which can't be reused may still contain reused inner ones.
-- Done: a one-way `freeze` (as a proposal, not implemented) and a section about mixed criticality.
+- Done: a section about mixed criticality. Instead of a one-way `freeze` the host protects leases, which needs
+  no new function (`--lease=protect` in the runtime).
 - Mention page faults, TLB flushes and a break-even size next to "0 copies" in the cost table.
 
 ## References
