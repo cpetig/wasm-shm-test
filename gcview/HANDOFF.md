@@ -17,7 +17,7 @@ change with the internal representation of references.
 
 | Repo | Role here | Write access |
 |---|---|---|
-| `cpetig/wasm-shm-test` | shared memory blocks: attach/detach, rights, partitions (`DESIGN.md`) | yes |
+| `cpetig/wasm-shm-test` | shared memory blocks: attach/detach, rights, partitions (`DESIGN.md`), and this directory | yes |
 | `cpetig/flat-types-rust` | flat list and string types, writer | yes |
 | `cpetig/wasm-embedded` | STM32F429 demo: wac, meld, synth, firmware, differential tests | yes |
 | `cpetig/wasmtime-adapter`, branch `arm32-size` | Wasmtime fork with the Thumb-2 backend | yes |
@@ -48,17 +48,9 @@ Proposed by Claude, not yet confirmed by Christof:
 
 ## Mixed criticality
 
-Components of different criticality share a device, so a fault in one must not disturb a more critical
-one. The compiled code doesn't provide this, and doesn't have to: neither the WIT nor the calls change
-when the system adds it. What Claude derives from this (not yet confirmed by Christof):
-
-- `--safety-bounds software` keeps a component inside its own memory and `blocks`, but `blocks` holds the
-  blocks of all components. Between criticality levels it isn't enough.
-- Options at such a boundary: the MPU grants each component only its attached blocks (32 byte to
-  4 GiB regions, a power of two in size and alignment on the M4, so it affects the pool), or the
-  system copies. On Linux a strict `detach` removes the mapping.
-- A trap in the critical component is a disturbance as well. Data from a less critical producer has to
-  be verified before use, and the producer must have lost write access before the verification.
+Moved to [`../DESIGN.md`](../DESIGN.md#mixed-criticality). For compiled views it means: `--safety-bounds software`
+isn't enough between levels, because `blocks` holds the blocks of all components, and a block from a less
+critical producer is frozen first, then verified, then read.
 
 ## Code in this bundle
 
@@ -146,13 +138,13 @@ Later: variants, options, writing (`struct.new`, `array.new*`), porting the pass
 - **Partitions:** a parent can still write to a range it handed out. Read-only guarantees need that
   rule settled in `wasm-shm-test`.
 
-## Suggested changes to `wasm-shm-test/DESIGN.md`
+## Suggested changes to [`../DESIGN.md`](../DESIGN.md)
 
 - The outlook says the GC option doesn't change whether values are copied between components. PR #773
   now requires reusing immutable GC objects if both sides use the GC ABI, the string encoding
   matches (only relevant if the type contains strings) and the type contains no handles, streams, futures or
   error contexts. An outer object which can't be reused may still contain reused inner ones.
-- Add a one-way `freeze`: read-only until the last handle is dropped.
+- Done: a one-way `freeze` (as a proposal, not implemented) and a section about mixed criticality.
 - Mention page faults, TLB flushes and a break-even size next to "0 copies" in the cost table.
 
 ## References

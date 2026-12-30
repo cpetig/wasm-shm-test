@@ -110,6 +110,122 @@ dropped their handles, and the pool needs no bookkeeping of its own. If all
 blocks are in use `allocate` waits for `released` of any of them. `publish`
 sends a lease, also of blocks which don't belong to the pool.
 
+## Freeze: giving up write access for good
+
+**Status: proposal, neither in the WIT nor in the runtimes yet.**
+
+A lease protects the bytes only as long as the lease lives. Afterwards the owner can write again,
+and with [permanent mappings](#strict-or-permanent-mappings) it still has a writable mapping all
+the time. `freeze` is a one-way step for the block itself:
+
+```wit
+// Nobody can write to this block any more, including the owner. This can't be undone.
+freeze: func() -> result<_, error>;
+```
+
+- **All handles become read-only:** this one, its clones and its partitions. `attach` with `write` fails
+  with `read-only`. The valid bytes, as given to the last `detach`, are fixed.
+- **It lasts as long as the block**, until the last handle to it or to anything derived from it is
+  dropped. If the block is a partition its range then returns to the parent, which is `busy` for
+  writing until then. So a pool can recycle frozen buffers.
+- **The host removes every writable mapping of the block, also in permanent mode.** This is
+  the difference which matters: afterwards the contents don't depend on the producer behaving well.
+  It costs one change of the mapping per block, while read mappings can stay permanent.
+- **Errors:** `busy` while a part is attached for writing, `empty` without valid bytes, `read-only`
+  if the handle has no write access. So a receiver can't freeze a buffer of somebody else.
+  Freezing a frozen block again does nothing.
+- **Receivers can ask for it:** `layout` gets a field `frozen`. A receiver which needs unchanging data checks it
+  before verifying the contents. The result of the verification then stays valid for the
+  life of the block, also for later leases of it.
+
+| | `lease` | `freeze` |
+| - | - | - |
+| who can't write | everybody, the owner has to wait | everybody, the owner has given it up |
+| ends | when the last lease is dropped | when the block is gone |
+| writable mappings in permanent mode | stay | removed |
+| intended for | buffers used again quickly between components which trust each other | data for a more critical receiver, data verified once and used often |
+
+**Limits.** Protection works on whole pages or MPU regions, so a frozen partition needs to be aligned to
+them (see "Shared pages" in the [draft](#draft-a-shared-memory-canonical-option)). DMA bypasses both MMU mappings and the MPU: a driver has to
+stop the transfer before it freezes the buffer. The native build has a single address space, there
+`freeze` can only refuse `attach`.
+
+## Mixed criticality
+
+Components of different criticality on one device are an important use case: a fault in a less critical
+component must not disturb a more critical one. The rule for this design:
+
+> Fault isolation is added at the system level, where it is needed. The canonical ABI, the WIT and
+> the compiled components stay the same.
+
+So `detach` doesn't invalidate the references a component still holds, neither pointers nor
+[GC views](gcview/README.md). Using them afterwards is an error of this component, and the system decides
+whether it has to contain the error. The same component binary can run next to trusted
+neighbors with permanent mappings, or behind a protected boundary.
+
+```mermaid
+flowchart LR
+    subgraph low["less critical"]
+        P[producer] --- PL[(pool of this level)]
+    end
+    subgraph boundary["boundary, configured in the system"]
+        F["freeze, or copy"]
+    end
+    subgraph high["more critical"]
+        V[verify] --> C[use]
+    end
+    PL --> F --> V
+```
+
+### What can go wrong
+
+| Fault of the less critical component | Countermeasure |
+| - | - |
+| Reads or writes after `detach` | Strict mappings (MMU), an MPU region per attachment, or a copy |
+| Changes data after the receiver has checked it | `freeze` before the verification |
+| Reaches neighboring blocks in the same page or region | One pool per level, or page aligned partitions |
+| Sends malformed data | The receiver verifies it, and handles a failure as an error |
+| Keeps a lease or an attachment forever | The critical side never waits for it, see below |
+| Programs DMA to a wrong address | The driver belongs to the highest level its DMA can reach |
+
+Software bounds checks alone aren't sufficient between levels. If all blocks are in one
+linear memory (as for [gcview](gcview/HANDOFF.md)) they keep a component inside this
+memory, but it holds the blocks of everybody.
+
+### Rules at a boundary
+
+1. **Isolation is a property of the connection**, not of the component. The host or integrator chooses
+   permanent, strict or copying for each pair of components. Inside one level permanent
+   mappings are fine.
+2. **First freeze, then verify, then use.** Any other order leaves a gap in which the producer can
+   change verified data. The verification runs at the level of the receiver.
+3. **Malformed data is an error, not a trap.** A trap of the critical component is a
+   disturbance as well, so bounds checks are the second line of defense, not the first.
+4. **The critical side never waits for the less critical one.** A subscriber which keeps its leases can empty
+   the pool, and `allocate` then waits forever. So leases of a critical pool should not
+   leave its level. Data going down is copied into a pool of the lower level, and if this one is full
+   the message is dropped.
+5. **Budgets per level.** Pools, storage and handles are limited for each level, so that one
+   level can't use up the memory of another.
+
+### Choosing the mechanism
+
+| | Where | Costs |
+| - | - | - |
+| Strict mapping | Linux, MMU | about 10 µs per attachment, plus page faults |
+| `freeze` with permanent read mappings | Linux, MMU | one change of the mapping per block |
+| MPU region per attachment | e.g. Cortex-M | few regions. On ARMv7-M size and alignment are the same power of two, so the pool has to provide such blocks |
+| Copy at the boundary | everywhere | one copy. Often the simplest choice for small data, and no lease crosses the boundary |
+
+### Current state
+
+- **Strict mode of the wasm runtime:** `detach` removes the mapping, so a lease can only be changed through
+  shared pages.
+- **Permanent mode:** a former writer can still change published data.
+- **Native build:** no isolation at all.
+- **Missing:** `freeze`, choosing the mode for each pair of components (`--detach` applies to all),
+  budgets, an `allocate` which doesn't wait, and any use of the MPU.
+
 ## Draft: a shared memory canonical option
 
 The `shared_memory` option of the wit-bindgen fork implements a subset of the
@@ -363,7 +479,8 @@ a block after `detach`, and a former writer can change data it has already
 published. All guarantees of a [lease](#leases-publishing-read-only-data) then
 depend on the producer. A component which only had read access still can't write.
 A sensible policy would be permanent mappings between components which trust
-each other, and strict ones at trust boundaries.
+each other, and strict ones (or [`freeze`](#freeze-giving-up-write-access-for-good)) at trust
+boundaries, see [Mixed criticality](#mixed-criticality).
 
 **Measurements** (`make bench`, optimized build, one Linux machine, median of batches,
 range of several runs, µs). Accessing one block, including reading all of it once:

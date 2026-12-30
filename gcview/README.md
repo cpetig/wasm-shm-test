@@ -31,7 +31,7 @@ change while it is in use. `descriptor()` reads the two values to call an export
 A function whose only result is a list returns the address, and the length in the exported global `view_len`,
 because synth has no multi-value.
 
- Variants, options and v128 are not supported.
+Variants, options and v128 are not supported.
 
 ## Accepted modules
 

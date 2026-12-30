@@ -132,6 +132,7 @@ Supporting pieces:
 | [`pub-sub/wasi-clocks/`](pub-sub/wasi-clocks) | Rust bindings for importing `wasi:clocks` 0.3 |
 | `wit-bindgen/` | submodule: fork of wit-bindgen (WASI 0.3 support, plus the native build option) |
 | `flat-types-rust/` | submodule: the flat data types used by example 3 |
+| [`gcview/`](gcview) | experiment: reading blocks with Wasm GC instructions, lowered to plain loads (needs only Node) |
 
 ## Generating code: the `shared_memory` option
 
