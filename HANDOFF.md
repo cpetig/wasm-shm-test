@@ -36,22 +36,29 @@ change with the internal representation of references.
 3. **Alignment:** as in the component model's canonical ABI. The pair aligns to IDX. Blocks and
    partitions must start at a multiple of 8.
 4. **Records:** a reference is the address of the record.
-5. **Arrays:** a reference is conceptually a handle to an absolute `{address, length}` descriptor.
-   Capacity exists only on the producer side.
+5. **Arrays:** a reference is two values, the absolute address of the elements and the length, as the
+   canonical ABI passes a list. Capacity exists only on the producer side.
+6. **`detach` doesn't revoke views** (Christof, 30 December 2026). Fault isolation is added at the system
+   level where it is needed, the canonical ABI stays the same. See "Mixed criticality".
 
 Proposed by Claude, not yet confirmed by Christof:
 
 - Zero all padding and unused slots, because blocks cross trust boundaries.
-- Keep the descriptor in registers (two values) inside a component, and create it in memory only
-  where it leaves the function. This is safe while `ref.eq` is rejected, because address and length
-  of an array never change.
 - Verify blocks from untrusted producers once, then keep them read-only.
 
-## Open decision, ask Christof first
+## Mixed criticality
 
-**Must `detach` revoke views?** If yes, use handles at component boundaries from the start:
-`detach` sets the length to 0, the descriptor must stay valid memory, and compiled code must reload
-it after every call or await. If components are trusted, two values are enough.
+Components of different criticality share a device, so a fault in one must not disturb a more critical
+one. The compiled code doesn't provide this, and doesn't have to: neither the WIT nor the calls change
+when the system adds it. What Claude derives from this (not yet confirmed by Christof):
+
+- `--safety-bounds software` keeps a component inside its own memory and `blocks`, but `blocks` holds the
+  blocks of all components. Between criticality levels it isn't enough.
+- Options at such a boundary: the MPU grants each component only its attached blocks (32 byte to
+  4 GiB regions, a power of two in size and alignment on the M4, so it affects the pool), or the
+  system copies. On Linux a strict `detach` removes the mapping.
+- A trap in the critical component is a disturbance as well. Data from a less critical producer has to
+  be verified before use, and the producer must have lost write access before the verification.
 
 ## Code in this bundle
 
@@ -75,8 +82,9 @@ type can't tell a `bool` from a `u8`, so these checks need the WIT type as well.
 ## Result with synth
 
 `synth compile consumer.lowered.wasm --target cortex-m4f --relocatable --all-exports` compiles all 8
-functions, with the installed 0.91.0 and with 0.92.2. `.text` is 1096 bytes with `--safety-bounds none`
-and 1632 with `software`. `blocks` is memory 1: the embedder places the section `.synth.wasm_mem_1`
+functions, with the installed 0.91.0 and with 0.92.2. `.text` is 904 bytes with `--safety-bounds none`
+and 1108 with `software` (1096 and 1632 when an array reference was the address of its pair, because
+every access read the pair again). `blocks` is memory 1: the embedder places the section `.synth.wasm_mem_1`
 (64 KiB, aligned to 64 KiB), its address is the symbol `__synth_wasm_data_1`.
 
 What synth refuses, always with an error and never with wrong code:
@@ -88,7 +96,7 @@ What synth refuses, always with an error and never with wrong code:
 | self-contained image (no `--relocatable`) | several memories need `--relocatable` |
 | `cortex-m3`, `cortex-m4` | only `hottest`: `f32` needs an FPU target |
 | RISC-V and AArch64 backends | no support for several memories |
-| functions returning two values | neither calls nor exports, see step 2 |
+| functions returning two values | neither calls nor exports (synth #1450), see step 2 |
 | `consumer.wasm`, not lowered | all functions: `array.get`, `array.get_u` and `array.len` are unknown |
 
 With `none` there is no protection at all, so only verified blocks and trusted references may be used.
@@ -96,12 +104,12 @@ With `none` there is no protection at all, so only verified blocks and trusted r
 ## Next steps
 
 1. Done: `node test.mjs`, and `consumer.lowered.wasm` with synth's multi-memory path (see above).
-2. Switch the pass to two-value array references. It needs the WIT type of each field, because the
-   GC type alone doesn't tell the three list layouts apart. Functions returning arrays need
-   multi-value, which synth lacks: it refuses calls to and exports of functions with several results
-   (synth #1450). Either define a return convention there (R0 and R1 fit AAPCS), or inline these
-   functions, or return the address of a descriptor.
-3. Add the other list layouts:
+2. Done: two-value array references. synth has no multi-value, so a function returning just an array
+   returns the address, and the length in the exported global `view_len`, which the caller reads
+   right after the call. A host function returning an array has to set it. An array among several results
+   uses multi-value, which V8 runs and synth refuses.
+3. Add the other list layouts. This needs the WIT type of each field, because the GC type alone doesn't tell
+   the three layouts apart:
    - `list<T, N>`: N inline elements, constant length.
    - `list<T, ..N>`: length in the smallest unsigned integer that holds N, padding to the element
      alignment, N inline slots. Alignment is the larger of the two. PR #640 agrees, except for the width of the

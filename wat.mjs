@@ -45,6 +45,7 @@ export function assemble(src) {
       else if (op === 'end') { labels.pop(); o.push(0xb); }
       else if (op === 'br' || op === 'br_if') o.push(op === 'br' ? 0xc : 0xd, ...uleb(lbl(nx())));
       else if (op === 'call') o.push(0x10, ...uleb(idx('func', nx())));
+      else if (op === 'select' && Array.isArray(toks[p])) o.push(0x1c, 1, ...ty(nx()[1]));
       else if (/^local\./.test(op)) o.push({ 'local.get': 0x20, 'local.set': 0x21, 'local.tee': 0x22 }[op], ...uleb(loc(nx())));
       else if (/^global\./.test(op)) o.push(op === 'global.get' ? 0x23 : 0x24, ...uleb(idx('global', nx())));
       else if (op === 'i32.const') o.push(0x41, ...sleb(nx()));

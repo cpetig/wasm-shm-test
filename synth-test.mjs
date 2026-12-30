@@ -1,13 +1,13 @@
 // node synth-test.mjs : runs consumer.wat, lowered and compiled by synth, in QEMU and compares it with V8.
 // Needs synth (or $SYNTH), arm-linux-gnueabihf-{gcc,objcopy} and qemu-arm. Emulated only, not the board: the harness
 // is a Linux program, so QEMU runs an A-profile CPU, which has the same Thumb-2 instructions.
-import { readFileSync, writeFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { assemble } from './wat.mjs';
-import { lower, viewTypes, layouts, verifyBlock } from './gcview.mjs';
+import { lower, viewTypes, layouts, verifyBlock, descriptor } from './gcview.mjs';
 
 const SYNTH = process.env.SYNTH ?? 'synth', CPU = process.env.QEMU_CPU ?? 'max';
 const wat = readFileSync(new URL('consumer.wat', import.meta.url), 'utf8'), gc = assemble(wat), types = viewTypes(gc), READINGS = 3;
@@ -58,10 +58,10 @@ extern uint8_t blocks[] __asm__("__synth_wasm_data_1");
 ${FN.map(f => `extern void w_${f}(void);`).join('\n')}
 static void (*const fns[])(void) = { ${FN.map(f => 'w_' + f).join(', ')} };
 static uint8_t mem0[65536] __attribute__((aligned(65536))); static uint32_t globals[64];
-struct regs { uint32_t a[3], fn, mem, size, globals, lo, hi; } r;
+struct regs { uint32_t a[4], fn, mem, size, globals, lo, hi; } r;
 __attribute__((naked, noinline)) static void enter(struct regs *p) {
-  __asm__ volatile("push {r0,r4-r11,lr}\\n mov r12,r0\\n ldr r11,[r12,#16]\\n ldr r10,[r12,#20]\\n ldr r9,[r12,#24]\\n"
-    "ldm r12,{r0,r1,r2,r3}\\n mov r12,r3\\n blx r12\\n pop {r3,r4-r11,lr}\\n str r0,[r3,#28]\\n str r1,[r3,#32]\\n bx lr\\n");
+  __asm__ volatile("push {r0,r4-r11,lr}\\n mov r12,r0\\n ldr r11,[r12,#20]\\n ldr r10,[r12,#24]\\n ldr r9,[r12,#28]\\n"
+    "ldm r12,{r0,r1,r2,r3}\\n ldr r12,[r12,#16]\\n blx r12\\n pop {r3,r4-r11,lr}\\n str r0,[r3,#32]\\n str r1,[r3,#36]\\n bx lr\\n");
 }
 static sigjmp_buf env; static void on(int s) { siglongjmp(env, s); }
 static uint32_t rd(void) { uint32_t v = 0; if (fread(&v, 4, 1, stdin) != 1) return 0xffffffff; return v; }
@@ -71,7 +71,7 @@ int main(void) {
     uint32_t at = rd(); if (at == 0xffffffff) return 0;
     uint32_t len = rd(); memset(blocks, 0xee, 65536); if (fread(blocks + at, 1, len, stdin) != len) return 2;
     for (uint32_t n = rd(); n--;) {
-      uint32_t f = rd(); r.a[0] = rd(); r.a[1] = rd(); r.a[2] = rd();
+      uint32_t f = rd(); r.a[0] = rd(); r.a[1] = rd(); r.a[2] = rd(); r.a[3] = rd();
       r.fn = (uint32_t)(uintptr_t)fns[f]; r.mem = (uint32_t)(uintptr_t)mem0; r.size = 65536; r.globals = (uint32_t)(uintptr_t)globals;
       int s = sigsetjmp(env, 1);
       if (s) printf(s == SIGILL ? "trap\\n" : "signal %d\\n", s);
@@ -80,7 +80,7 @@ int main(void) {
   }
 }`;
 
-const dir = mkdtempSync(join(process.env.WORK ?? tmpdir(), 'gcview-'));
+const dir = process.env.WORK ?? join(tmpdir(), 'gcview-synth-test'); mkdirSync(dir, { recursive: true });
 let failed = 0;
 for (const bounds of ['none', 'software']) for (const index of [1, 2, 4]) for (const pad of [true, false]) {
   const name = `${bounds}, index ${index}, ${pad ? 'aligned' : 'unaligned'}`, p = f => join(dir, f);
@@ -90,20 +90,21 @@ for (const bounds of ['none', 'software']) for (const index of [1, 2, 4]) for (c
   execFileSync('arm-linux-gnueabihf-objcopy', ['-R', '.ARM.attributes', ...FN.flatMap(f => ['--redefine-sym', `${f}=w_${f}`]), p('m.o')]);
   execFileSync('arm-linux-gnueabihf-gcc', ['-static', '-no-pie', '-mthumb', '-march=armv7-a+fp', '-O1', '-w', p('h.c'), p('m.o'), '-o', p('t')]);
   const x = run(low), mem = new Uint8Array(x.blocks.buffer), real = run(gc), input = [], want = [];
+  const ref = (b, at) => { mem.fill(0xee); mem.set(b, at); return descriptor(x.blocks.buffer, at, index); };
   const u32 = (...a) => input.push(Buffer.from(new Uint32Array(a).buffer));
   const add = (b, at, calls) => { mem.fill(0xee); mem.set(b, at); u32(at, b.length); input.push(Buffer.from(b)); u32(calls.length); for (const [f, ...a] of calls) { u32(f, ...a); want.push([attempt(() => { const r = x[FN[f]](...a); return typeof r === 'bigint' ? r : r >>> 0; }), FN[f], a]); } };
   for (let n = 0; n < 60; n++) {
     const v = Array.from({ length: rnd(index === 1 ? 4 : 9) }, () => reading(index === 1)), b = flat(v, index, pad);
     assert(verifyBlock(types, READINGS, b, 0, index, pad));
     const at = pad ? Math.floor((65536 - b.length) / 8) * 8 : 65536 - b.length, first = want.length, list = callList(v); // odd addresses if unaligned
-    add(b, at, list.map(([f, i, j]) => [f, at, i, j]));
+    add(b, at, list.map(([f, i, j]) => [f, ...ref(b, at), i, j]));
     const obj = gcObject(v); list.forEach(([f, i, j], k) => assert.deepEqual(want[first + k][0], attempt(() => { const r = real[FN[f]](obj, i, j); return typeof r === 'bigint' ? r : r >>> 0; })));
   }
   const good = want.length;
   if (bounds === 'software') for (let n = 0; n < 200; n++) { // unverified data and references: has to trap where wasm traps
     const v = Array.from({ length: 1 + rnd(3) }, () => reading(true)), b = flat(v, index, pad); for (let k = 1 + rnd(3); k--;) b[rnd(b.length)] = rnd(256);
-    const at = pad ? Math.floor((65536 - b.length) / 8) * 8 : 65536 - b.length, bad = [at, 65535, 65536 - index, 65536, 0x7fffffff, 0xfffffff8, 0xffffffff][rnd(7)];
-    add(b, at, [[0, bad, 0, 0], ...(index === 4 ? [] : [[1, bad, 0, 0]]), [3, bad, 0, 0], [5, bad, 1, 0], [6, bad, 0, 0], [4, bad, 0, rnd(4)]]);
+    const at = pad ? Math.floor((65536 - b.length) / 8) * 8 : 65536 - b.length, l = ref(b, at), bad = [l, [l[0], l[1] + 9], [65535, 4], [65536, 4], [0x7fffffff, 4], [0xfffffff8, 4], [0xffffffff, 4]][rnd(7)];
+    add(b, at, [[0, ...bad, 0, 0], ...(index === 4 ? [] : [[1, ...bad, 0, 0]]), [3, ...bad, 0, 0], [5, ...bad, 1, 0], [6, ...bad, 0, 0], [4, ...bad, 0, rnd(4)]]);
   }
   const q = spawnSync('qemu-arm', ['-cpu', CPU, p('t')], { input: Buffer.concat(input), maxBuffer: 1 << 28 }), got = q.stdout.toString().trim().split('\n');
   const bad = want.map((w, i) => [w, got[i] === undefined ? 'missing' : got[i].length === 16 ? BigInt('0x' + got[i]) : got[i]]).filter(([w, g]) => w[0] !== g);
@@ -111,5 +112,4 @@ for (const bounds of ['none', 'software']) for (const index of [1, 2, 4]) for (c
   console.log(`${name}: ${want.length} calls (${want.length - good} on corrupted data, ${want.filter(w => w[0] === 'trap').length} traps), ${bad.length} differences${q.status ? `, qemu ${q.status ?? q.signal} ${q.stderr}` : ''}`);
   for (const [w, g] of bad.slice(0, 5)) console.log(`  ${w[1]}(${w[2]}) = ${g}, expected ${w[0]}`);
 }
-rmSync(dir, { recursive: true });
 process.exit(failed ? 1 : 0);

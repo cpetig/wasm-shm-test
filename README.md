@@ -24,7 +24,14 @@ Alignment follows the canonical ABI: every value, including the first element of
 to its type, and the pair to the index width. Positions are relative to the block, so the block (or
 partition) has to start at a multiple of 8. Producers should zero the padding.
 
-A reference is the i32 address of the record or pair. Variants, options and v128 are not supported.
+A reference to a record is its i32 address. A reference to a list or string is two i32 values, the address
+of the elements and the length, as in the canonical ABI. They are read once from the pair, so the block must not
+change while it is in use. `descriptor()` reads the two values to call an export.
+
+A function whose only result is a list returns the address, and the length in the exported global `view_len`,
+because synth has no multi-value.
+
+ Variants, options and v128 are not supported.
 
 ## Accepted modules
 
@@ -39,8 +46,8 @@ that long.
 ## Trust
 
 The pass validates its input and relies on well-formed blocks. Check blocks from untrusted producers
-once with `verifyBlock()` and keep them read-only afterwards. Whoever calls an export passes a plain
-i32 as the reference, so calls from another component need the same care.
+once with `verifyBlock()` and keep them read-only afterwards. Whoever calls an export passes plain
+i32 values as the reference, so calls from another component need the same care.
 
 ## Files
 

@@ -3,11 +3,13 @@
 //
 //   node gcview.mjs in.wasm out.wasm [--index 1|2|4] [--unaligned]
 //
-// A reference becomes the i32 address of flat data in the added memory "blocks":
+// Flat data in the added memory "blocks":
 //   record      fields in order, C layout
 //   list/string { delta: IDX, length: IDX }, data at (address of the pair) + delta, unsigned
+// A reference to a record becomes its i32 address, one to an array two i32: address of the elements and length,
+// as in the canonical ABI. They are read from the pair once, by the instruction which reads the field or element.
 // Everything is aligned as in the component model's canonical ABI, the pair like its IDX.
-// Records and pairs are stored inline in their parent, so reading them only computes an address.
+// Records and pairs are stored inline in their parent, so reading a record only computes an address.
 //
 // Accepted: read-only, non-null views held in locals, parameters, results and blocks.
 // Rejected: everything that could let a view escape or that needs a header (see README.md).
@@ -89,105 +91,184 @@ export function lower(wasm, { index = 4, aligned = true } = {}) {
   if (!WebAssembly.validate(wasm)) fail('input is not a valid module');            // the type safety the lowering relies on
   const secs = sections(wasm), types = viewTypes(wasm), lay = layouts(types, index);
   const isView = t => t.ht?.idx !== undefined && types[t.ht.idx].kind !== 'func';
-  const valType = (t, where = '') => {
-    if (t.num !== undefined) return [t.num];
-    if (isView(t)) { if (t.nullable) fail('nullable view reference (use (ref $t))'); if (where) fail(`view reference stored in a ${where}`); return [I32]; }
+  const kind = t => isView(t) ? (types[t.ht.idx].kind === 'array' ? 'array' : 'record') : 'plain'; // of a value on the stack
+  const kinds = ts => ts.map(kind);
+  // The value types which represent t, each one as its bytes
+  const valTypes = (t, where = '') => {
+    if (t.num !== undefined) return [[t.num]];
+    if (isView(t)) { if (t.nullable) fail('nullable view reference (use (ref $t))'); if (where) fail(`view reference stored in a ${where}`); return kind(t) === 'array' ? [[I32], [I32]] : [[I32]]; }
     if (t.ht.idx === undefined && !ABSTRACT_OK.has(t.ht.abs)) fail('abstract GC reference (anyref, eqref, ...)');
-    return t.short ? [t.short] : [t.nullable ? 0x63 : 0x64, ...(t.ht.idx !== undefined ? sleb(t.ht.idx) : [t.ht.abs])];
+    return [t.short ? [t.short] : [t.nullable ? 0x63 : 0x64, ...(t.ht.idx !== undefined ? sleb(t.ht.idx) : [t.ht.abs])]];
   };
+  const valType = (t, where) => valTypes(t, where).flat();
+  const vec = ts => { const v = ts.flatMap(t => valTypes(t)); return [...uleb(v.length), ...v.flat()]; };
+  // A function returning just an array returns its address, the length is in the global "view_len"
+  const viaGlobal = f => f.results.length === 1 && kind(f.results[0]) === 'array';
   const tableType = r => { const t = valType(storageType(r), 'table'), p = r.p; const f = r.u8(); r.leb(); if (f & 1) r.leb(); return [...t, ...r.raw(p)]; };
   const limits = r => { const f = r.u8(); r.leb(); if (f & 1) r.leb(); if (f & 8) r.leb(); };
 
-  let memories = 0; const funcType = []; let imported = 0;
+  let memories = 0, globals = 0; const funcType = []; let imported = 0;
   for (const s of secs) {
     const r = new Reader(s.body);
     if (s.id === 2) for (let n = r.u32(); n--;) {
       r.skip(r.u32()); r.skip(r.u32()); const k = r.u8();
-      if (k === 0) { funcType.push(r.u32()); imported++; } else if (k === 1) tableType(r); else if (k === 2) { limits(r); memories++; } else if (k === 3) { valType(storageType(r), 'global'); r.u8(); } else fail('unsupported import kind ' + k);
+      if (k === 0) { funcType.push(r.u32()); imported++; } else if (k === 1) tableType(r); else if (k === 2) { limits(r); memories++; } else if (k === 3) { valType(storageType(r), 'global'); r.u8(); globals++; } else fail('unsupported import kind ' + k);
     }
     if (s.id === 3) for (let n = r.u32(); n--;) funcType.push(r.u32());
     if (s.id === 5) memories += r.u32();
+    if (s.id === 6) globals += r.u32();
     if (s.id === 13) fail('exception tags are not supported');
     if (s.id === 0) { const nm = new TextDecoder().decode(s.body.subarray(r.u32() * 0 + r.p, r.p + s.body[0])); if (/^(reloc\.|linking)/.test(nm)) fail(`custom section "${nm}": lowering would invalidate relocations`); }
   }
-  const blocks = memories; // index of the added memory
+  const blocks = memories, viewLen = globals; // indices of the added memory and global
+  const needsGlobal = types.some(t => t.kind === 'func' && viaGlobal(t));
+
+  const addedTypes = []; // function types for blocks whose type contains an array
+  const blockType = (params, results) => {
+    const all = [...params, ...results].map(kind);
+    if (!all.includes('array')) return null;
+    const t = [0x60, ...vec(params), ...vec(results)], key = t.join(); let i = addedTypes.findIndex(x => x.join() === key);
+    if (i < 0) i = addedTypes.push(t) - 1;
+    return sleb(types.length + i);
+  };
 
   const load = (op, natural, offset) => { const a = aligned ? Math.log2(natural) : 0; return blocks ? [op, a | 0x40, ...uleb(blocks), ...uleb(offset)] : [op, a, ...uleb(offset)]; };
   const loadIndex = off => load({ 1: 0x2d, 2: 0x2f, 4: 0x28 }[index], index, off);
-  const loadItem = (t, sub, off) => { // sub: 2 = plain, 3 = signed, 4 = unsigned
-    if (isView(t)) return off ? [0x41, ...sleb(off), 0x6a] : [];
+  const get = i => [0x20, ...uleb(i)], set = i => [0x21, ...uleb(i)], tee = i => [0x22, ...uleb(i)];
+  const GET_LEN = [0x23, ...uleb(viewLen)], SET_LEN = [0x24, ...uleb(viewLen)];
+  const addConst = n => n ? [0x41, ...sleb(n), 0x6a] : [];
+  const loadItem = (t, sub, off, tmp) => { // [address] -> [value], sub: 2 = plain, 3 = signed, 4 = unsigned
+    if (kind(t) === 'record') return addConst(off);
+    if (kind(t) === 'array') { const p = tmp(0); return [...tee(p), ...addConst(off), ...get(p), ...loadIndex(off), 0x6a, ...get(p), ...loadIndex(off + index)]; } // address, length
     const op = { 0x7f: 0x28, 0x7e: 0x29, 0x7d: 0x2a, 0x7c: 0x2b, 0x78: sub === 3 ? 0x2c : 0x2d, 0x77: sub === 3 ? 0x2e : 0x2f }[t.num];
     return load(op, SIZE[t.num], off);
   };
-  const get = i => [0x20, ...uleb(i)], set = i => [0x21, ...uleb(i)];
-  const arrayGet = (ti, sub, ref, idx) => {
-    const e = types[ti].elem.type, n = lay[ti].stride, sh = Math.log2(n);
+  const arrayGet = (ti, sub, tmp) => { // [address, length, index] -> [value]
+    const n = lay[ti].stride, sh = Math.log2(n), idx = tmp(0), len = tmp(1);
     const scale = n === 1 ? [] : Number.isInteger(sh) ? [0x41, sh, 0x74] : [0x41, ...sleb(n), 0x6c];
-    return [...set(idx), ...set(ref),
-      ...get(idx), ...get(ref), ...loadIndex(index), 0x4f, 0x04, 0x40, 0x00, 0x0b,     // idx >= length: trap
-      ...get(ref), ...get(ref), ...loadIndex(0), 0x6a, ...get(idx), ...scale, 0x6a,    // ref + delta + idx * stride
-      ...loadItem(e, sub, 0)];
+    return [...set(idx), ...set(len),
+      ...get(idx), ...get(len), 0x4f, 0x04, 0x40, 0x00, 0x0b,                          // idx >= length: trap
+      ...get(idx), ...scale, 0x6a, ...loadItem(types[ti].elem.type, sub, 0, tmp)];
   };
 
-  // Copies one expression, replacing GC instructions. Returns the new bytes.
-  const expr = (r, ref, idx) => {
-    const out = []; let depth = 1;
-    while (depth) {
-      const at = r.p, op = r.u8(); let rep = null;
+  // Copies one expression, replacing GC instructions. Returns the new bytes. Tracks the kinds of all values
+  // on the stack, because an array takes two of them. The input is valid, so this needs no error checks.
+  const expr = (r, { results = [], locals = [], tmp } = {}) => {
+    const out = [], stack = [], ctl = [{ height: 0, label: kinds(results), results: kinds(results) }];
+    const top = () => ctl.at(-1), push = (...k) => stack.push(...k);
+    const pop = (n = 1) => { let k; while (n--) k = stack.length > top().height ? stack.pop() : undefined; return k; }; // undefined: unreachable code
+    const dead = () => { stack.length = top().height; };
+    const label = n => ctl[ctl.length - 1 - n], lenResult = viaGlobal({ results });
+    const leaves = n => lenResult && n === ctl.length - 1; // branch out of a function returning an array
+    const call = f => { pop(f.params.length); push(...kinds(f.results)); return viaGlobal(f); };
+    while (ctl.length) {
+      const at = r.p, op = r.u8(); let rep = null, after = [];
       if (op === 0x02 || op === 0x03 || op === 0x04) {
-        depth++; const c = r.b[r.p];
-        if (c === 0x40) r.p++; else if (c === 0x63 || c === 0x64 || (c >= 0x68 && c <= 0x7f)) rep = [op, ...valType(storageType(r))]; else r.leb();
-      } else if (op === 0x0b) depth--;
-      else if (op === 0x0e) { for (let n = r.u32() + 1; n--;) r.leb(); }
-      else if (op === 0x11) { r.leb(); r.leb(); }
-      else if ([0x0c, 0x0d, 0x10, 0x12, 0x14, 0x15, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x3f, 0x40, 0x41, 0x42, 0xd2].includes(op)) r.leb();
-      else if (op === 0x13) { r.leb(); r.leb(); }
-      else if (op === 0x1c) { const n = r.u32(); rep = [op, ...uleb(n)]; for (let k = n; k--;) rep.push(...valType(storageType(r))); }
-      else if (op >= 0x28 && op <= 0x3e) { if (r.u32() & 0x40) r.leb(); r.leb(); }
-      else if (op === 0x43) r.skip(4);
-      else if (op === 0x44) r.skip(8);
-      else if (op === 0xd0) { const h = heapType(r); valType({ nullable: true, ht: h }); }
-      else if (op === 0xfc) { const s = r.u32(); if (s > 17) fail('unknown instruction 0xfc ' + s); for (let n = [0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 2, 1, 2, 1, 2, 1, 1, 1][s]; n--;) r.leb(); }
+        const c = r.b[r.p]; let params = [], res = [];
+        if (c === 0x40) r.p++; else if (c === 0x63 || c === 0x64 || (c >= 0x68 && c <= 0x7f)) { res = [storageType(r)]; rep = [op, ...valType(res[0])]; } else ({ params, results: res } = types[r.s33()]);
+        const own = blockType(params, res); if (own) rep = [op, ...own];
+        if (op === 0x04) pop(); pop(params.length);
+        ctl.push({ height: stack.length, params: kinds(params), label: kinds(op === 0x03 ? params : res), results: kinds(res) }); push(...kinds(params));
+      } else if (op === 0x05) { dead(); push(...top().params); }
+      else if (op === 0x0b) { dead(); const f = ctl.pop(); push(...f.results); if (!ctl.length && lenResult) rep = [...SET_LEN, op]; }
+      else if (op === 0x0c) { if (leaves(r.u32())) rep = [...SET_LEN, ...r.raw(at)]; dead(); }
+      else if (op === 0x0d) {
+        const n = r.u32(); pop(); if (leaves(n)) { const c = tmp(0); rep = [...set(c), ...SET_LEN, ...get(c), ...r.raw(at), ...GET_LEN]; }
+        const l = label(n).label; pop(l.length); push(...l);
+      }
+      else if (op === 0x0e) { for (let n = r.u32() + 1; n--;) if (leaves(r.u32())) fail('br_table out of a function returning an array'); dead(); }
+      else if (op === 0x0f) { if (lenResult) rep = [...SET_LEN, op]; dead(); }
+      else if (op === 0x10) { if (call(types[funcType[r.u32()]])) after = GET_LEN; }
+      else if (op === 0x11) { const t = types[r.u32()]; r.leb(); pop(); if (call(t)) after = GET_LEN; }
+      else if (op === 0x14) { pop(); if (call(types[r.u32()])) after = GET_LEN; }
+      else if (op === 0x12 || op === 0x15) { r.leb(); dead(); }                       // tail calls: the callee has set the length
+      else if (op === 0x13) { r.leb(); r.leb(); dead(); }
+      else if (op === 0x1a) { if (pop() === 'array') rep = [op, op]; }
+      else if (op === 0x1b) { pop(2); push(pop()); }
+      else if (op === 0x1c) {
+        r.u32(); const t = storageType(r); pop(3); push(kind(t)); rep = [op, 1, ...valTypes(t)[0]];
+        if (kind(t) === 'array') { const [c, l2, a2, l1] = [0, 1, 2, 3].map(tmp); rep = [...set(c), ...set(l2), ...set(a2), ...set(l1), ...get(a2), ...get(c), ...rep, ...get(l1), ...get(l2), ...get(c), ...rep]; }
+      }
+      else if (op >= 0x20 && op <= 0x22) {
+        const { type, at: i } = locals[r.u32()], k = kind(type); if (op !== 0x20) pop(); if (op !== 0x21) push(k);
+        rep = k !== 'array' ? [op, ...uleb(i)] : { 0x20: [...get(i), ...get(i + 1)], 0x21: [...set(i + 1), ...set(i)], 0x22: [...set(i + 1), ...tee(i), ...get(i + 1)] }[op];
+      }
+      else if (op === 0x24 || op === 0x26) { r.leb(); pop(op === 0x24 ? 1 : 2); }
+      else if (op === 0x25 || op === 0x40) { r.leb(); pop(); push('plain'); }
+      else if (op === 0x23 || op === 0x3f || op === 0x41 || op === 0x42 || op === 0xd2) { r.leb(); push('plain'); }
+      else if (op >= 0x28 && op <= 0x3e) { if (r.u32() & 0x40) r.leb(); r.leb(); if (op <= 0x35) { pop(); push('plain'); } else pop(2); }
+      else if (op === 0x43 || op === 0x44) { r.skip(op === 0x43 ? 4 : 8); push('plain'); }
+      else if (op >= 0x45 && op <= 0xc4) { pop(op === 0x45 || op === 0x50 || (op >= 0x67 && op <= 0x69) || (op >= 0x79 && op <= 0x7b) || (op >= 0x8b && op <= 0x91) || (op >= 0x99 && op <= 0x9f) || op >= 0xa7 ? 1 : 2); push('plain'); }
+      else if (op === 0xd0) { const h = heapType(r); valType({ nullable: true, ht: h }); push('plain'); }
+      else if (op === 0xd1) { const k = pop(); if (k === 'array' || k === 'record') fail('ref.is_null on a view, which is never null'); push('plain'); }
+      else if (op === 0xfc) {
+        const s = r.u32(); if (s > 17) fail('unknown instruction 0xfc ' + s);
+        for (let n = [0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 2, 1, 2, 1, 2, 1, 1, 1][s]; n--;) r.leb();
+        pop([1, 1, 1, 1, 1, 1, 1, 1, 3, 0, 3, 3, 3, 0, 3, 2, 0, 3][s]); if (s <= 7 || s === 15 || s === 16) push('plain');
+      }
       else if (op === 0xfb) {
         const s = r.u32();
-        if (s >= 2 && s <= 4) { const t = r.u32(), f = r.u32(); rep = loadItem(types[t].fields[f].type, s, lay[t].offsets[f]); }
-        else if (s >= 11 && s <= 13) rep = arrayGet(r.u32(), s - 9, ref, idx);
-        else if (s === 15) rep = loadIndex(index);
+        if (s >= 2 && s <= 4) { const t = r.u32(), f = r.u32(), type = types[t].fields[f].type; pop(); push(kind(type)); rep = loadItem(type, s, lay[t].offsets[f], tmp); }
+        else if (s >= 11 && s <= 13) { const t = r.u32(); pop(2); push(kind(types[t].elem.type)); rep = arrayGet(t, s - 9, tmp); }
+        else if (s === 15) { pop(); push('plain'); const l = tmp(0); rep = [...set(l), 0x1a, ...get(l)]; }
         else fail(({ 0: 'struct.new', 1: 'struct.new_default', 5: 'struct.set', 6: 'array.new', 7: 'array.new_default', 8: 'array.new_fixed', 9: 'array.new_data', 10: 'array.new_elem', 14: 'array.set', 16: 'array.fill', 17: 'array.copy', 20: 'ref.test', 21: 'ref.test', 22: 'ref.cast', 23: 'ref.cast' }[s] ?? `GC instruction 0xfb ${s}`) + ' is not in the view profile');
       }
       else if (op === 0xd3) fail('ref.eq is not in the view profile');
-      else if (!(op <= 0x01 || op === 0x05 || op === 0x0f || op === 0x1a || op === 0x1b || (op >= 0x45 && op <= 0xc4) || op === 0xd1)) fail('unsupported instruction 0x' + op.toString(16));
+      else if (op === 0x00) dead();
+      else if (op !== 0x01) fail('unsupported instruction 0x' + op.toString(16));
       for (const b of rep ?? r.raw(at)) out.push(b);
+      for (const b of after) out.push(b);
     }
     return out;
   };
 
+  const vecOf = (r, f) => { const n = r.u32(), o = uleb(n); for (let i = 0; i < n; i++) for (const b of f(i)) o.push(b); return o; };
+  const func = (r, type) => {
+    r.u32(); const locals = [], decl = []; let next = 0, temps = 0;
+    const local = type => { locals.push({ type, at: next }); next += valTypes(type).length; };
+    type.params.forEach(local); const params = next;
+    for (let g = r.u32(); g--;) { let c = r.u32(); const t = storageType(r); while (c--) local(t); }
+    for (const l of locals) if (l.at >= params) for (const t of valTypes(l.type)) { const d = decl.at(-1); if (d && d[1].join() === t.join()) d[0]++; else decl.push([1, t]); }
+    const code = expr(r, { results: type.results, locals, tmp: k => { temps = Math.max(temps, k + 1); return next + k; } });
+    if (temps) decl.push([temps, [I32]]);
+    const body = [...uleb(decl.length), ...decl.flatMap(([n, t]) => [...uleb(n), ...t]), ...code];
+    return [...uleb(body.length), ...body];
+  };
+  const codeSection = secs.find(s => s.id === 10);                                     // first, it adds types
+  const codeReader = codeSection && new Reader(codeSection.body);
+  const code = codeSection && vecOf(codeReader, i => func(codeReader, types[funcType[imported + i]]));
+
   const out = [0, 97, 115, 109, 1, 0, 0, 0];
   const emit = (id, body) => { out.push(id, ...uleb(body.length)); for (const b of body) out.push(b); };
-  const vecOf = (r, f) => { const n = r.u32(), o = uleb(n); for (let i = 0; i < n; i++) for (const b of f(i)) o.push(b); return o; };
-  const extra = { 5: [0, 1], 7: [6, ...new TextEncoder().encode('blocks'), 2, ...uleb(blocks)] }; // (memory (export "blocks") 1)
-  const append = (id, s) => { const r = s ? new Reader(s.body) : null, n = r ? r.u32() : 0; emit(id, [...uleb(n + 1), ...(r ? s.body.subarray(r.p) : []), ...extra[id]]); delete extra[id]; };
+  const name = n => { const b = new TextEncoder().encode(n); return [...uleb(b.length), ...b]; };
+  const extra = { 5: [[0, 1]], 7: [[...name('blocks'), 2, ...uleb(blocks)]] };         // (memory (export "blocks") 1)
+  if (needsGlobal) { extra[6] = [[I32, 1, 0x41, 0, 0x0b]]; extra[7].push([...name('view_len'), 3, ...uleb(viewLen)]); }
+  const append = (id, n = 0, rest = []) => { emit(id, [...uleb(n + (extra[id]?.length ?? 0)), ...rest, ...(extra[id] ?? []).flat()]); delete extra[id]; };
   const ORDER = [1, 2, 3, 4, 5, 13, 6, 7, 8, 9, 12, 10, 11], rank = id => ORDER.indexOf(id);
   for (const s of secs) {
     const r = new Reader(s.body);
-    if (s.id) for (const id of [5, 7]) if (extra[id] && rank(s.id) > rank(id)) append(id);
-    if (s.id === 1) emit(1, [...uleb(types.length), ...types.flatMap(t => t.kind === 'func' // view types become unused () -> () so indices stay valid
-      ? [0x60, ...uleb(t.params.length), ...t.params.flatMap(x => valType(x)), ...uleb(t.results.length), ...t.results.flatMap(x => valType(x))] : [0x60, 0, 0])]);
+    if (s.id) for (const id of [5, 6, 7]) if (extra[id] && rank(s.id) > rank(id)) append(id);
+    if (s.id === 1) emit(1, [...uleb(types.length + addedTypes.length), ...types.flatMap(t => t.kind !== 'func' ? [0x60, 0, 0]  // view types become unused () -> () so indices stay valid
+      : [0x60, ...vec(t.params), ...(viaGlobal(t) ? [1, I32] : vec(t.results))]), ...addedTypes.flat()]);
     else if (s.id === 4) { if (s.body.includes(0x63) || s.body.includes(0x64)) { const q = new Reader(s.body); for (let n = q.u32(); n--;) { if (q.b[q.p] === 0x40) fail('tables with initialisers are not supported'); tableType(q); } } emit(4, s.body); }
-    else if (s.id === 5 || s.id === 7) append(s.id, s);
-    else if (s.id === 6) emit(6, vecOf(r, () => { const t = valType(storageType(r), 'global'), m = r.u8(); return [...t, m, ...expr(r)]; }));
-    else if (s.id === 10) emit(10, vecOf(r, i => {
-      r.u32(); let n = types[funcType[imported + i]].params.length; const groups = r.u32(), decl = [];
-      for (let g = groups; g--;) { const c = r.u32(); n += c; decl.push(...uleb(c), ...valType(storageType(r))); }
-      const code = expr(r, n, n + 1), body = [...uleb(groups + 1), ...decl, 2, I32, ...code];
-      return [...uleb(body.length), ...body];
-    }));
+    else if (s.id === 5 || s.id === 7) { const n = r.u32(); append(s.id, n, s.body.subarray(r.p)); }
+    else if (s.id === 6) { const n = r.u32(), o = []; for (let i = n; i--;) { const t = valType(storageType(r), 'global'), m = r.u8(); o.push(...t, m, ...expr(r)); } append(6, n, o); }
+    else if (s.id === 10) emit(10, code);
+    else if (s.id === 0 && new TextDecoder().decode(s.body.subarray(0, 5)) === '\x04name') { // indices of locals have changed: drop their names
+      const o = [...s.body.subarray(0, 5)]; r.skip(5); while (r.p < r.end) { const p = r.p, id = r.u8(); r.skip(r.u32()); if (id !== 2) o.push(...r.raw(p)); } emit(0, o);
+    }
     else emit(s.id, s.body);
   }
-  for (const id of [5, 7]) if (extra[id]) append(id);
+  for (const id of [5, 6, 7]) if (extra[id]) append(id);
   const result = new Uint8Array(out);
   if (!WebAssembly.validate(result)) fail('internal error: output does not validate');
   return result;
+}
+
+/** The two values {address, length} which represent the list with its pair at `at`, to call an export. */
+export function descriptor(memory, at, index = 4) {
+  const dv = new DataView(memory), rd = p => index === 1 ? dv.getUint8(p) : index === 2 ? dv.getUint16(p, true) : dv.getUint32(p, true);
+  return [at + rd(at), rd(at + index)];
 }
 
 /** Checks a block written by an untrusted producer. The block must stay read-only afterwards.

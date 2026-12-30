@@ -2,7 +2,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { assemble } from './wat.mjs';
-import { lower, viewTypes, layouts, verifyBlock } from './gcview.mjs';
+import { lower, viewTypes, layouts, verifyBlock, descriptor } from './gcview.mjs';
 
 const wat = readFileSync(new URL('consumer.wat', import.meta.url), 'utf8');
 const gc = assemble(wat), types = viewTypes(gc), READINGS = 3;
@@ -42,13 +42,13 @@ function flat(value, index, pad) {
 }
 const reading = small => [Array.from({ length: rnd(small ? 4 : 12) }, () => rnd(128)), rnd(1 << 24) * 1000003, rnd(20000) / 8 - 1000, rnd(2), Array.from({ length: rnd(small ? 3 : 20) }, () => rnd(65536))];
 const attempt = f => { try { return f(); } catch (e) { if (e instanceof WebAssembly.RuntimeError) return 'trap'; throw e; } };
-function calls(x, root, v) {
-  const o = [x.count(root), x.sum_samples(root), x.hottest(root)];
+function calls(x, root, v) { // root: one GC reference or address and length
+  const o = [x.count(...root), x.sum_samples(...root), x.hottest(...root)];
   for (let i = 0; i <= v.length; i++) { // the last index is out of bounds
-    o.push(attempt(() => x.name_len(root, i)), attempt(() => x.time(root, i)), attempt(() => x.door(root, i)));
-    for (let j = 0; j <= (v[i]?.[0].length ?? 0); j++) o.push(attempt(() => x.name_byte(root, i, j)));
+    o.push(attempt(() => x.name_len(...root, i)), attempt(() => x.time(...root, i)), attempt(() => x.door(...root, i)));
+    for (let j = 0; j <= (v[i]?.[0].length ?? 0); j++) o.push(attempt(() => x.name_byte(...root, i, j)));
   }
-  o.push(attempt(() => x.name_len(root, -1))); return o;
+  o.push(attempt(() => x.name_len(...root, -1))); return o;
 }
 
 // ---- 1. differential test
@@ -59,7 +59,7 @@ for (const index of [1, 2, 4]) for (const pad of [false, true]) { const aligned 
     const v = Array.from({ length: rnd(index === 1 ? 4 : 9) }, () => reading(index === 1)), b = flat(v, index, pad);
     assert(verifyBlock(types, READINGS, b, 0, index, pad)); if (!pad && !verifyBlock(types, READINGS, b, 0, index)) misaligned++;
     const at = Math.floor((65536 - b.length) / 8) * 8; mem.fill(0xee); mem.set(b, at);
-    const want = calls(real, gcObject(v), v), got = calls(x, at, v);
+    const want = calls(real, [gcObject(v)], v), got = calls(x, descriptor(x.blocks.buffer, at, index), v);
     assert.deepEqual(got, want); compared += got.length; traps += got.filter(r => r === 'trap').length; cases++;
   }
 }
@@ -73,8 +73,8 @@ assert(misaligned > 0); console.log(`alignment: ${misaligned} of 300 unpadded bl
     (func (export "len") (param $l (ref $l)) (param $i i32) (result i32) local.get $l local.get $i array.get $l array.len)
     (func (export "at") (param $l (ref $l)) (param $i i32) (param $j i32) (result i32) local.get $l local.get $i array.get $l local.get $j array.get_u $s))`);
   const x = run(lower(m, { index: 1 })), b = [0, 0, 4, 3, 0, 0, 6, 1, 5, 1, 4, 2, 65, 66, 67, 67];
-  new Uint8Array(x.blocks.buffer).set(b);
-  const s = Array.from({ length: x.n(2) }, (_, i) => String.fromCharCode(...Array.from({ length: x.len(2, i) }, (_, j) => x.at(2, i, j))));
+  new Uint8Array(x.blocks.buffer).set(b); const l = descriptor(x.blocks.buffer, 2, 1);
+  const s = Array.from({ length: x.n(...l) }, (_, i) => String.fromCharCode(...Array.from({ length: x.len(...l, i) }, (_, j) => x.at(...l, i, j))));
   assert.deepEqual(s, ['A', 'B', 'CC']); console.log('flat-types-rust buffer:', s.join(' '));
 }
 
@@ -94,18 +94,50 @@ assert(misaligned > 0); console.log(`alignment: ${misaligned} of 300 unpadded bl
     (func (export "n") (param $l (ref $l)) (result i32) local.get $l array.len)
     (func (export "len") (param $l (ref $l)) (param $i i32) (result i32) local.get $l local.get $i array.get $l array.len)
     (func (export "at") (param $l (ref $l)) (param $i i32) (param $j i32) (result i32) local.get $l local.get $i array.get $l local.get $j array.get_u $s))`);
-  const strings = (x, r) => Array.from({ length: x.n(r) }, (_, i) => String.fromCharCode(...Array.from({ length: x.len(r, i) }, (_, j) => x.at(r, i, j))));
+  const strings = (x, r) => Array.from({ length: x.n(...r) }, (_, i) => String.fromCharCode(...Array.from({ length: x.len(...r, i) }, (_, j) => x.at(...r, i, j))));
   const at = 264; // any address works, the data is position independent
   const check = (name, m, index, h, want) => {
     const x = run(lower(m, { index })), b = new Uint8Array(hex(h)), t = viewTypes(m);
     assert(verifyBlock(t, t.findIndex(d => d.kind === 'struct'), b, 0, index), name);
     new Uint8Array(x.blocks.buffer).set(b, at); assert.equal(x.id(at), 0x12345678);
-    const got = x.m ? Array.from({ length: x.m(at) }, (_, k) => strings(x, x.sub(at, k))) : strings(x, at);
+    const got = x.m ? Array.from({ length: x.m(at) }, (_, k) => strings(x, [x.sub(at, k), x.view_len.value])) : strings(x, [at]);
     assert.deepEqual(got, want); console.log(`${name}:`, JSON.stringify(got));
   };
   check('slide 5, 16 bit', flatList, 2, '78563412 0400 0200 0800 0600 0a00 0400 737472696e67 64617461', ['string', 'data']);
   check('slide 6, 8 bit', flatList, 1, '78563412 0202 0406 0804 737472696e67 64617461', ['string', 'data']);
   check('slide 7, nested', nested, 1, '78563412 0202 0402 1001 0406 0804 737472696e67 64617461 0204 74657374', [['string', 'data'], ['test']]);
+}
+
+// ---- 2c. an array is two values: everything which moves, drops or returns one, compared with real GC
+{
+  const T = '(type $s (array i8)) (type $l (array (ref $s)))';
+  const L = '(param $l (ref $l)) (param $i i32)', OUT = '(result (ref $s))', item = 'local.get $l local.get $i array.get $l', first = 'local.get $l i32.const 0 array.get $l';
+  const fns = {
+    drop: ['i32', `(local $t (ref $s)) ${item} local.tee $t drop local.get $t array.len ${first} drop`],
+    select: ['(ref $s)', `${item} ${first} local.get $i i32.const 2 i32.lt_u select (result (ref $s))`],
+    block: ['(ref $s)', `block $b ${OUT} ${item} local.get $i br_if $b drop ${first} br $b end`],
+    ifelse: ['(ref $s)', `local.get $i if ${OUT} ${item} else ${first} end`],
+    early: ['(ref $s)', `local.get $i if ${item} return end ${first}`],
+    br_out: ['(ref $s)', `${item} local.get $i br_if 0 drop ${first} br 0`],
+    dead: ['(ref $s)', `${item} return drop drop array.len drop`],
+    chain: ['(ref $s)', `local.get $l local.get $i call $early drop local.get $l local.get $i call $br_out`],
+    two: ['(ref $s) (ref $s)', `${item} ${first}`],
+    use_two: ['i32', `local.get $l local.get $i call $two drop array.len`],
+  };
+  const base = `${T} ${Object.entries(fns).map(([n, [res, body]]) => `(func $${n} (export "${n}") ${L} (result ${res}) ${body})`).join('\n')}`;
+  const read = '(func (export "len") (param $s (ref $s)) (result i32) local.get $s array.len) (func (export "at") (param $s (ref $s)) (param $i i32) (result i32) local.get $s local.get $i array.get_u $s)';
+  const mk = '(func (export "mk") (result (ref $l)) i32.const 65 array.new_fixed $s 1 i32.const 66 i32.const 67 array.new_fixed $s 2 array.new_fixed $s 0 i32.const 68 array.new_fixed $s 1 array.new_fixed $l 4)';
+  const g = run(assemble(`(module ${base} ${read} ${mk})`)), x = run(lower(assemble(`(module ${base} ${read})`), { index: 1 }));
+  new Uint8Array(x.blocks.buffer).set([2, 4, 8, 1, 7, 2, 7, 0, 5, 1, 65, 66, 67, 68], 40); // pair, 4 string pairs, contents
+  const real = [g.mk()], low = descriptor(x.blocks.buffer, 40, 1), text = (m, s) => Array.from({ length: m.len(...s) }, (_, k) => String.fromCharCode(m.at(...s, k))).join('');
+  let n = 0;
+  for (const [f, [res]] of Object.entries(fns)) for (let i = 0; i <= 4; i++) {
+    const want = attempt(() => g[f](...real, i)), got = attempt(() => x[f](...low, i)); n++;
+    if (want === 'trap' || res === 'i32') assert.equal(got, want, `${f} ${i}`);
+    else if (f === 'two') assert.deepEqual([text(x, got.slice(0, 2)), text(x, got.slice(2))], want.map(s => text(g, [s])));
+    else assert.equal(text(x, [got, x.view_len.value]), text(g, [want]), `${f} ${i}`);
+  }
+  console.log(`array values: ${n} calls equal`);
 }
 
 // ---- 3. corrupted blocks: whatever the verifier accepts must never read past the block
@@ -116,8 +148,8 @@ assert(misaligned > 0); console.log(`alignment: ${misaligned} of 300 unpadded bl
     for (let k = 1 + rnd(3); k--;) b[rnd(b.length)] = rnd(4) ? rnd(32) : rnd(256);
     if (!verifyBlock(types, READINGS, b)) { rejected++; continue; }
     accepted++; const at = 65536 - b.length; mem.set(b, at);              // ends exactly at the end of memory
-    const c = x.count(at); x.sum_samples(at); x.hottest(at);
-    for (let i = 0; i < c; i++) { x.time(at, i); const l = x.name_len(at, i); for (let j = 0; j < l; j++) x.name_byte(at, i, j); }
+    const l = descriptor(x.blocks.buffer, at), c = x.count(...l); x.sum_samples(...l); x.hottest(...l);
+    for (let i = 0; i < c; i++) { x.time(...l, i); const n = x.name_len(...l, i); for (let j = 0; j < n; j++) x.name_byte(...l, i, j); }
   }
   console.log(`corrupted blocks: ${rejected} rejected, ${accepted} accepted and read without a trap`);
 }
