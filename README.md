@@ -117,6 +117,7 @@ The examples build on each other:
 | 4b | [`examples/boundary`](examples/boundary/src/main.rs) | a faulty producer can't change data it has published, if the host protects leases (`make run-boundary`) |
 | 5 | [`examples/typed`](examples/typed) | ordinary WIT with lists, strings and records, passed in shared memory by [generated code](#generating-code-the-shared_memory-option) |
 | 6 | [`examples/pool`](examples/pool/src/main.rs) | a publisher recycling its buffers: leases, waiting for subscribers, forwarding existing data |
+| 6b | [`examples/limit`](examples/limit/src/main.rs) | a slow subscriber can't use up the pool, if the host limits its attachments (`make run-limit`) |
 | 7 | [`examples/bench`](examples/bench) | attaching, reading and the copying ABI compared (`make bench`) |
 
 Example 2 makes the point that the host only provides the mechanism. The
@@ -294,6 +295,8 @@ This is a proof of concept. **Don't use the runtime in production.**
   ([details](DESIGN.md#strict-or-permanent-mappings)). With make:
   `make run-typed DETACH=--detach=keep`. Adding `--lease=protect` (`LEASE=--lease=protect`) keeps published data safe
   from a faulty producer ([details](DESIGN.md#protected-leases)).
+- `runtime --read-limit=N` limits how many blocks each component can attach for reading at the same time, so that a
+  slow subscriber can't use up the pool by keeping messages attached ([details](DESIGN.md#limiting-slow-subscribers)).
 - On wasm, a partition that doesn't start or end on a page boundary also
   makes the neighboring bytes in those pages visible to whoever attaches it.
 - Mapping replaces the pages of the donated region. Whatever the guest stored

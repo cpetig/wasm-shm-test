@@ -107,7 +107,11 @@ impl<'a, T: Copy> ReadGuard<'a, T> {
         let layout = block.layout();
         // a copy of a less aligned partition would have a different alignment
         let contents = if layout.prefer_attach || layout.alignment < 8 {
-            Self::attach(block)?
+            match Self::attach(block) {
+                // the host limits the number of attached blocks, a copy doesn't count
+                Err(Error::Busy) if layout.alignment >= 8 => Self::copy(block, layout.valid)?,
+                other => other?,
+            }
         } else {
             Self::copy(block, layout.valid)?
         };

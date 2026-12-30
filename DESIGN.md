@@ -150,6 +150,36 @@ The producer pays as much as with strict mappings, including a page fault for ea
 readers there are, the more a protected lease saves compared to strict mappings. Keeping the
 mapping and only changing its protection might avoid some of the page faults, this hasn't been tried.
 
+## Limiting slow subscribers
+
+A subscriber decides how long it keeps a message attached. So that a less critical or untrusted one can't use up
+the pool of a publisher, the host limits how many blocks it can have attached for reading at the same time. In the
+runtime this is the option `--read-limit=N` (default: no limit).
+
+- At the limit `attach` fails with `busy`. The subscriber detaches an older block, copies the data with `read`, or
+  loses this message. The publisher isn't involved.
+- `read` keeps nothing attached, so it isn't limited. The generated code (`shared_memory` option) falls back to
+  it by itself, except for partitions with an alignment below 8: a copy would be aligned differently, so this is
+  an error. A limit of 0 means that a component can only copy.
+- Code which calls `attach` directly has to handle `busy`. Most of the examples don't, and stop.
+- Writing isn't limited, it is exclusive anyway.
+- The host counts attachments for each linear memory, so neither clones nor partitions help to get around the limit.
+  Attaching the same block twice counts twice.
+
+The pool can then be planned: the sum of the limits of all subscribers, plus the buffers the publisher
+needs for itself. For messages nobody has attached yet see below.
+
+[`examples/limit`](examples/limit/src/main.rs) has a pool of three buffers and a subscriber which never detaches
+(`make run-limit`). With a limit of two all messages are published, without it the fourth
+`allocate` waits forever.
+
+**Not covered: leases which aren't attached.** A handle alone keeps the buffer locked as well. A subscriber which
+collects handles without attaching them still uses up the pool (feature `hoard` of the example). The
+host can't count them for each component, because it doesn't see which component owns a handle. Proposal: the
+host may withdraw a lease which isn't attached, and `attach` or `read` of it then fail. Nobody loses
+memory they are using, because only attached blocks have an address. But it weakens the guarantee that a
+lease stays valid until it is dropped, so this isn't decided yet.
+
 ## Mixed criticality
 
 Components of different criticality on one device are an important use case: a fault in a less critical
@@ -185,7 +215,8 @@ flowchart LR
 | Changes data after the receiver has checked it | A [protected lease](#protected-leases) before the verification |
 | Reaches neighboring blocks in the same page or region | One pool per level, or page aligned partitions |
 | Sends malformed data | The receiver verifies it, and handles a failure as an error |
-| Keeps a lease or an attachment forever | The critical side never waits for it, see below |
+| Keeps an attachment forever | A [limit](#limiting-slow-subscribers) on blocks attached for reading |
+| Keeps a lease without attaching it | Open, see [there](#limiting-slow-subscribers). Until then a copy at the boundary |
 | Programs DMA to a wrong address | DMA bypasses the MPU and MMU mappings: the driver belongs to the highest level its DMA can reach, and stops a transfer before publishing the buffer |
 
 Software bounds checks alone aren't sufficient between levels. If all blocks are in one
@@ -201,10 +232,11 @@ memory, but it holds the blocks of everybody.
    change verified data. The verification runs at the level of the receiver.
 3. **Malformed data is an error, not a trap.** A trap of the critical component is a
    disturbance as well, so bounds checks are the second line of defense, not the first.
-4. **The critical side never waits for the less critical one.** A subscriber which keeps its leases can empty
-   the pool, and `allocate` then waits forever. So leases of a critical pool should not
-   leave its level. Data going down is copied into a pool of the lower level, and if this one is full
-   the message is dropped.
+4. **The critical side never waits for the less critical one.** A less critical subscriber gets a
+   [limit](#limiting-slow-subscribers) on the blocks it has attached for reading, and the pool is large enough for the
+   sum of all limits. A subscriber at its limit loses messages, the publisher doesn't wait. As long as
+   leases which aren't attached can't be withdrawn, data for a subscriber which might collect them has to
+   be copied into a pool of its level.
 5. **Budgets per level.** Pools, storage and handles are limited for each level, so that one
    level can't use up the memory of another.
 
@@ -226,8 +258,9 @@ memory, but it holds the blocks of everybody.
 - **A trap ends everything:** writing to a read-only mapping traps. wasmtime then stops the whole store, so all
   components of the composition. Levels which have to survive each other need separate stores or processes.
 - **Native build:** no isolation at all.
-- **Missing:** choosing the mode for each pair of components (`--detach` and `--lease` apply to all),
-  budgets, an `allocate` which doesn't wait, and any use of the MPU.
+- **Limit for readers:** `--read-limit=N` is counted for each component, but N is the same for all of them.
+- **Missing:** choosing the mode and the limit for each component (`--detach`, `--lease` and `--read-limit` apply
+  to all), withdrawing leases which aren't attached, budgets for storage and handles, an `allocate` which doesn't wait, and any use of the MPU.
 
 ## Draft: a shared memory canonical option
 

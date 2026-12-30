@@ -1,0 +1,16 @@
+[package]
+name = "limit"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+wasm-shm = { workspace = true }
+wit-bindgen = { workspace = true }
+futures = { workspace = true }
+wasi-clocks = { workspace = true }
+
+[features]
+default = ["canonical"]
+canonical = ["wasi-clocks/canonical", "wasm-shm/canonical", "wit-bindgen/canonical"]
+# keep the leases which can't be attached: the limit doesn't cover this
+hoard = []

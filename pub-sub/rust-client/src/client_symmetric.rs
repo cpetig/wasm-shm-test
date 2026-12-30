@@ -356,6 +356,8 @@ pub mod test {
                 /// storage, no matter which handle is used: this includes clones,
                 /// partitions and the parent. The result is `busy` if the range
                 /// overlaps an attachment (or lease) which excludes this one.
+                /// The host can limit how many blocks a component has attached for
+                /// reading, this is `busy` as well: detach another one or use `read`.
                 #[allow(async_fn_in_trait)]
                 pub fn attach(
                     &self,

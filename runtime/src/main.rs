@@ -283,6 +283,15 @@ impl Buffers {
         self.uses += 1;
         let base = linear.0.cast::<u8>().cast_mut();
         let regions = self.regions.get_mut(&linear).ok_or(Error::NoStorage)?;
+        if let Some(limit) = self.read_limit.filter(|_| !write) {
+            let reading = (regions.iter().flat_map(|r| &r.used))
+                .filter(|p| p.attached && !p.writing)
+                .count();
+            // not `no-storage`, more storage doesn't help
+            if reading >= limit {
+                return Err(Error::Busy);
+            }
+        }
         for (index, region) in regions.iter_mut().enumerate() {
             let idle = region.used.iter_mut().find(|p| {
                 !p.attached
@@ -448,6 +457,8 @@ struct Buffers {
     mode: DetachMode,
     /// `lease` removes writable mappings, whatever `mode` says
     protect_leases: bool,
+    /// how many blocks each guest (linear memory) can attach for reading at the same time
+    read_limit: Option<usize>,
     uses: u64,
 }
 
@@ -458,7 +469,7 @@ struct HostState {
 }
 
 impl HostState {
-    fn new(mode: DetachMode, protect_leases: bool) -> Self {
+    fn new(mode: DetachMode, protect_leases: bool, read_limit: Option<usize>) -> Self {
         let mut builder = WasiCtxBuilder::new();
         builder.inherit_stdio();
         Self {
@@ -468,6 +479,7 @@ impl HostState {
                 regions: HashMap::new(),
                 mode,
                 protect_leases,
+                read_limit,
                 uses: 0,
             },
         }
@@ -915,13 +927,15 @@ mod myshm {
     ) -> wasmtime::Result<(BlockLayout,)> {
         /// up to this size changing the mapping takes longer than copying, see DESIGN.md
         const COPY_LIMIT: u32 = 65536;
-        let keep = ctx.data_mut().get_buffers().mode != DetachMode::Strict;
+        let buffers = ctx.data_mut().get_buffers();
+        let keep = buffers.mode != DetachMode::Strict;
+        let can_attach = buffers.read_limit != Some(0);
         let inner = &ctx.data_mut().table().get(&objid).unwrap().inner;
         let valid = inner.valid.load(Ordering::Relaxed);
         Ok((BlockLayout {
             size: inner.size,
             valid,
-            prefer_attach: keep || valid > COPY_LIMIT,
+            prefer_attach: can_attach && (keep || valid > COPY_LIMIT),
             // start of the file: 8, otherwise the lowest bit of the offset
             alignment: 1 << inner.offset.trailing_zeros().min(3),
         },))
@@ -1028,6 +1042,7 @@ fn main() -> anyhow::Result<()> {
         let mut wasm_module_path = "combined.wasm".to_string();
         let mut mode = DetachMode::Strict;
         let mut protect_leases = false;
+        let mut read_limit = None;
         for arg in std::env::args().skip(1) {
             match arg.as_str() {
                 "--detach=strict" => mode = DetachMode::Strict,
@@ -1035,11 +1050,14 @@ fn main() -> anyhow::Result<()> {
                 "--detach=alternate" => mode = DetachMode::Alternate(false),
                 "--lease=trust" => protect_leases = false,
                 "--lease=protect" => protect_leases = true,
+                option if option.starts_with("--read-limit=") => {
+                    read_limit = Some(option["--read-limit=".len()..].parse()?)
+                }
                 option if option.starts_with("--") => anyhow::bail!("unknown option {option}"),
                 _ => wasm_module_path = arg,
             }
         }
-        let mut store = Store::new(&engine, HostState::new(mode, protect_leases));
+        let mut store = Store::new(&engine, HostState::new(mode, protect_leases, read_limit));
         let component = Component::from_file(&engine, &wasm_module_path)
             .map_err(|e| e.context(format!("loading {wasm_module_path}")))?;
 

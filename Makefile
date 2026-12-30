@@ -4,15 +4,17 @@
 RUNTIME := runtime/target/debug/runtime
 # what the host does at detach: --detach=strict (default), keep or alternate, see DESIGN.md
 DETACH :=
+# --read-limit=N: how many blocks each component can attach for reading at the same time
+LIMIT :=
 # --lease=protect removes writable mappings of published data, whatever DETACH says
 LEASE :=
 EX := examples/target/wasm32-wasip3/debug
 EXR := examples/target/wasm32-wasip3/release
 NATIVE := --no-default-features -F symmetric
 
-.PHONY: all runtime minimal pub-sub complex partition boundary pool typed run-minimal run-pub-sub run-complex run-partition run-boundary run-pool run-typed bench native run-native clean
+.PHONY: all runtime minimal pub-sub complex partition boundary pool limit typed run-minimal run-pub-sub run-complex run-partition run-boundary run-pool run-limit run-typed bench native run-native clean
 
-all: runtime minimal pub-sub complex partition boundary pool typed
+all: runtime minimal pub-sub complex partition boundary pool limit typed
 
 runtime:
 	cd runtime && cargo build
@@ -41,6 +43,11 @@ pool: pub-sub
 	cd examples && cargo build --target wasm32-wasip3 -p pool
 	wasm-tools compose --skip-validation -o $(EX)/pool-composed.wasm $(EX)/pool.wasm -d pub-sub/target/wasm32-wasip3/debug/pub-sub.wasm
 
+# a slow subscriber which isn't allowed to use up the pool
+limit: pub-sub
+	cd examples && cargo build --target wasm32-wasip3 -p limit
+	wasm-tools compose --skip-validation -o $(EX)/limit-composed.wasm $(EX)/limit.wasm -d pub-sub/target/wasm32-wasip3/debug/pub-sub.wasm
+
 # lists and records in shared memory, using the shared_memory option of wit-bindgen
 # (validation is skipped: main exports async wasi:cli/run)
 typed:
@@ -48,16 +55,16 @@ typed:
 	wasm-tools compose --skip-validation -o $(EX)/typed.wasm $(EX)/typed-main.wasm -d $(EX)/filter.wasm
 
 run-minimal: runtime minimal
-	$(RUNTIME) $(DETACH) $(LEASE) $(EX)/minimal.wasm
+	$(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/minimal.wasm
 
 run-pub-sub: runtime pub-sub
-	$(RUNTIME) $(DETACH) $(LEASE) pub-sub/target/wasm32-wasip3/debug/combined.wasm
+	$(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) pub-sub/target/wasm32-wasip3/debug/combined.wasm
 
 run-complex: runtime complex
-	$(RUNTIME) $(DETACH) $(LEASE) $(EX)/complex.wasm
+	$(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/complex.wasm
 
 run-partition: runtime partition
-	$(RUNTIME) $(DETACH) $(LEASE) $(EX)/partition.wasm
+	$(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/partition.wasm
 
 run-boundary: runtime boundary
 	$(RUNTIME) --detach=strict $(EX)/boundary.wasm
@@ -65,10 +72,13 @@ run-boundary: runtime boundary
 	$(RUNTIME) --detach=alternate --lease=protect $(EX)/boundary.wasm
 
 run-pool: runtime pool
-	$(RUNTIME) $(DETACH) $(LEASE) $(EX)/pool-composed.wasm
+	$(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/pool-composed.wasm
+
+run-limit: runtime limit
+	$(RUNTIME) $(DETACH) $(LEASE) --read-limit=2 $(EX)/limit-composed.wasm
 
 run-typed: runtime typed
-	$(RUNTIME) $(DETACH) $(LEASE) $(EX)/typed.wasm
+	$(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/typed.wasm
 
 # compares attaching, reading and the copying ABI for both ways to detach (optimized build)
 bench:
