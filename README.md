@@ -115,7 +115,7 @@ The examples build on each other:
 | 3 | [`examples/complex`](examples/complex) | structured data: a `list<string>` built mostly in place with [flat data types](https://github.com/cpetig/flat-types-rust), read by two subscribers without any copy after construction |
 | 4 | [`examples/partition`](examples/partition/src/main.rs) | the partition and rights rules, one checked step at a time (overlap, read-only, `busy`, nesting, lifetime) |
 | 4b | [`examples/boundary`](examples/boundary/src/main.rs) | a faulty producer can't change data it has published, if the host protects leases (`make run-boundary`) |
-| 5 | [`examples/typed`](examples/typed) | ordinary WIT with lists, strings and records, passed in shared memory by [generated code](#generating-code-the-shared_memory-option) |
+| 5 | [`examples/typed`](examples/typed) | ordinary WIT with lists, strings and records, passed in shared memory by [generated code](#generating-code-the-shared_memory-option) in Rust, C++ and C |
 | 6 | [`examples/pool`](examples/pool/src/main.rs) | a publisher recycling its buffers: leases, waiting for subscribers, forwarding existing data |
 | 6b | [`examples/limit`](examples/limit/src/main.rs) | a slow subscriber can't use up the pool, if the host limits its attachments and withdraws unused leases (`make run-limit`) |
 | 7 | [`examples/bench`](examples/bench) | attaching, reading and the copying ABI compared (`make bench`) |
@@ -139,7 +139,7 @@ Supporting pieces:
 ## Generating code: the `shared_memory` option
 
 The wit-bindgen fork can do the attaching, writing and reading of flat data
-for you (Rust only). The WIT doesn't mention shared memory:
+for you, in Rust, C++ and C. The WIT doesn't mention shared memory:
 
 ```wit
 summarize: func(readings: list<reading>, threshold: f32) -> result<list<string>, string>;
@@ -187,9 +187,47 @@ attaches or copies the data, whatever the host expects to be faster
 until there is room for all simultaneous attachments, or not at all if you donate
 enough with `add-storage` before.
 
+### C++ and C
+
+```sh
+wit-bindgen cpp wit --world app --shared-memory test:typed/analysis
+wit-bindgen c wit --world app --shared-memory test:typed/analysis
+```
+
+Signatures and layout are the same for all languages, so they can call each other. Lists, strings and
+records are structs which you access directly. In C++ the types are named as in Rust:
+
+```cpp
+Buffer arguments(4096);
+auto readings = arguments.Fill<List<Reading>>([](wit::flat::Writer &w, auto &list) {
+  Reading *r = w.Allocate(list, 1);
+  if (r == nullptr)
+    return false; // too small
+  r->id = 1;
+  w.Set(r->name, "low"); // the writer remembers errors
+  return true;
+});
+Buffer buffer(1024);
+auto summary = Summarize(*readings, 5.0f, buffer); // std::expected<Block<...>, CallError>
+auto access = summary->Read();                     // attaches or copies, and checks the contents
+for (const wit::flat::String &line : (*access)->value()) { /* line.view() */ }
+```
+
+In C each type gets functions with its name as the prefix (`T_create`, `T_publish`, `T_read`, `T_receive`,
+`T_fill`, `T_forward`), the generated header explains them. See [`examples/typed/cpp`](examples/typed/cpp) and
+[`examples/typed/c`](examples/typed/c), which do the same as the Rust example.
+
+- Reading checks the whole block once: offsets, alignment, discriminants, `bool`, `char` and UTF-8. Invalid data is an
+  error, afterwards the access doesn't need any checks. Rust checks at each access instead.
+- C++ needs `std::expected` (C++23, or a replacement for C++20), and references passed to an async
+  function have to stay valid until it is done.
+- Not implemented: `--symmetric` (native) for both, `--split-interfaces` for C++, and `--no-helpers` for C.
+
+### Rules for all languages
+
 - Parameters and results without a list or string are passed as usual.
-- The WIT dependencies need the package `test:shm`, and the crate `wasm-shm`
-  is the runtime part of the generated code.
+- The WIT dependencies need the package `test:shm`. The runtime part of the generated code is the
+  crate `wasm-shm` for Rust, the generated file `wit_shm.h` for C++, and included for C.
 - The option changes the type of the component, so **both sides have to
   select the same functions**. Composing fails otherwise.
 - Not implemented, reported as an error: `tuple`, `variant`, `enum`, `flags`,
@@ -243,6 +281,7 @@ make run-complex     # two subscribers print "hello one" ... "hello ten"
 make run-pool        # recycling buffers, waiting for subscribers
 make run-partition   # prints one "ok:" line per checked rule
 make run-typed       # generated code for lists and records, one "ok:" line per check
+make run-typed-c     # the same between C++ and C (needs wasi-sdk, set WASI_SDK_PATH unless it is in /opt/wasi-sdk)
 ```
 
 `make` builds everything. Each step on its own:

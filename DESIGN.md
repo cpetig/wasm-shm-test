@@ -341,7 +341,8 @@ every attachment, so data aligned for its writer is aligned for every reader.
 `elem_size` rules of the canonical ABI for 32 bit memories. The only difference:
 the pointer of a list or string is an unsigned offset *relative to the position
 of the pointer itself*. The data it refers to is always located behind it. This
-is `flat-types-rust` with `u32` as the index type.
+is `flat-types-rust` with `u32` as the index type. The offset of an empty list or
+string has no meaning.
 
 **As a canonical option.** With `canon lift` and `canon lower` options
 (`shared-memory`), the core signature would be the one above, but the type of
@@ -359,7 +360,14 @@ host can remember "valid as type T" to skip it when the block is forwarded. The
 cost depends on the type: `list<u8>` or `list<f32>` only need the bounds of one
 pointer. For calls the type is known from the signature. `publish` and
 `stream<memory-block>` of pub-sub would need a typed variant. Until then the
-readers have to check: `flat-types-rust` does this at each access.
+readers have to check: `flat-types-rust` does this at each access. The generated
+C and C++ code checks the whole block once after attaching it, as the host would.
+This is only sound because the contents of a lease don't change.
+
+Such a check needs a limit: many lists can refer to the same elements, then the time is
+quadratic (or worse) in the size of the block. So the data must not
+overlap. The C and C++ code enforces this by a budget: all lists and strings together
+can't be larger than the block.
 
 **What is missing.**
 

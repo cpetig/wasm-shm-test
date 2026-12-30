@@ -12,7 +12,7 @@ EX := examples/target/wasm32-wasip3/debug
 EXR := examples/target/wasm32-wasip3/release
 NATIVE := --no-default-features -F symmetric
 
-.PHONY: all runtime minimal pub-sub complex partition boundary pool limit typed run-minimal run-pub-sub run-complex run-partition run-boundary run-pool run-limit run-typed bench native run-native test test-wasm test-native clean
+.PHONY: all runtime minimal pub-sub complex partition boundary pool limit typed typed-c run-minimal run-pub-sub run-complex run-partition run-boundary run-pool run-limit run-typed run-typed-c bench native run-native test test-wasm test-native clean
 
 all: runtime minimal pub-sub complex partition boundary pool limit typed
 
@@ -54,6 +54,10 @@ typed:
 	cd examples && cargo build --target wasm32-wasip3 -p typed-main -p typed-filter
 	wasm-tools compose --skip-validation -o $(EX)/typed.wasm $(EX)/typed-main.wasm -d $(EX)/filter.wasm
 
+# the same in C and C++, in all combinations with Rust: needs wasi-sdk (WASI_SDK_PATH)
+typed-c: typed
+	examples/typed/build-c.sh
+
 run-minimal: runtime minimal
 	$(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/minimal.wasm
 
@@ -80,6 +84,10 @@ run-limit: runtime limit
 run-typed: runtime typed
 	$(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/typed.wasm
 
+# <caller>-<callee>
+run-typed-c: runtime typed-c
+	for pair in cpp-c c-cpp; do $(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/typed-$$pair.wasm || exit 1; done
+
 # compares attaching, reading and the copying ABI for both ways to detach (optimized build)
 bench:
 	cd runtime && cargo build --release
@@ -100,10 +108,10 @@ run-native:
 	cd examples && cargo run --target-dir target/native -p partition $(NATIVE)
 	cd examples && cargo run --target-dir target/native -p pool $(NATIVE)
 
-# all examples in all modes of the host, and gcview (needs Node 22+)
+# all examples in all modes of the host (needs wasi-sdk), and gcview (needs Node 22+)
 test: test-wasm test-native
 
-test-wasm: all
+test-wasm: all typed-c
 	cd examples && cargo build --target wasm32-wasip3 -p boundary --features trap --target-dir target/trap
 	./test.sh
 

@@ -90,7 +90,8 @@ the core signatures would be
   also the normal reaction to a buffer which is too small, because calling again would repeat the side effects.
 - **Layout:** the layout of the canonical ABI for 32 bit memories, except that the pointer of a list or string is an
   unsigned offset from its own position, always forward ([#398](https://github.com/WebAssembly/component-model/issues/398)).
-  Blocks start at a multiple of 8 bytes. So the data is independent of its address.
+  Blocks start at a multiple of 8 bytes. So the data is independent of its address. The data of different lists and strings
+  must not overlap, and the offset of an empty one is ignored.
 - **The callee decides about access.** It can attach, copy or only forward an argument.
 
 ### Different options on both sides
@@ -105,7 +106,8 @@ the core signatures would be
 
 The host checks the contents once, when a lease crosses a component boundary: offsets, alignment, discriminants, `bool`, `char` and
 UTF-8. As a lease can't change, the result stays true, and the host can remember it for the next hop. A `list<u8>` needs only
-one bounds check. *Not implemented:* in the prototype the reader checks at each access.
+one bounds check. As data can't overlap, the time is limited by the size of the block. *Not implemented in the host:* in the
+prototype the reader checks, in Rust at each access, in C and C++ once after attaching.
 
 This order matters: **first lease, then verify, then use.**
 
@@ -167,9 +169,9 @@ several hops or readers, or with permanent mappings. That is why this should be 
 ## State of the prototype
 
 - **Tested:** blocks, leases, partitions and pub-sub on Wasmtime/Linux, and without isolation as native code. A `shared_memory` option of a
-  [wit-bindgen fork](https://github.com/cpetig/wit-bindgen/tree/shared-memory) for Rust generates the signatures above, as handles of a
+  [wit-bindgen fork](https://github.com/cpetig/wit-bindgen/tree/shared-memory) for Rust, C++ and C generates the signatures above, as handles of a
   host resource and not as a canonical option.
-- **Missing:** the canonical option itself, copying between different options, validation by the host, other languages.
+- **Missing:** the canonical option itself, copying between different options, validation by the host, languages with a garbage collector.
 
 ## Questions
 

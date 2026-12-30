@@ -89,6 +89,18 @@ USED_UP="message 3: the subscriber used up the pool"
         tail -n 8 "$OUT/gcview.out"
     fi &
     wait
+    # C and C++, <caller>-<callee>: the same output as in Rust
+    for pair in rust-c rust-cpp c-rust c-c c-cpp cpp-rust cpp-c cpp-cpp; do
+        passes typed-$pair $EX/typed-$pair.wasm "${ALL[@]}" "$WITHDRAW" &
+    done
+    wait
+    for pair in rust-c rust-cpp c-rust c-c c-cpp cpp-rust cpp-c cpp-cpp; do
+        if cmp -s "$OUT/typed.0.sorted" "$OUT/typed-$pair.0.sorted"; then
+            echo "ok      typed-$pair same as Rust"
+        else
+            echo "FAILED  typed-$pair: the output differs from Rust"
+        fi
+    done
 } >"$OUT/result"
 grep '^ok' "$OUT/result" | sort
 grep -v '^ok' "$OUT/result"
@@ -96,4 +108,4 @@ passed=$(grep -c '^ok' "$OUT/result")
 failed=$(grep -c '^FAILED' "$OUT/result")
 echo "$passed passed, $failed failed"
 # also notice a check which didn't report anything
-[ "$failed" = 0 ] && [ "$passed" = 56 ]
+[ "$failed" = 0 ] && [ "$passed" = 120 ]
