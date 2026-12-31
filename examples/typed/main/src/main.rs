@@ -1,11 +1,13 @@
 //! Creates arguments in shared memory and looks at the results in place
 use flat_types::test_typed_analysis::{
-    self as types, Event, EventCase, EventView, Level, Reading, ReadingCreator,
+    self as types, Event, EventCase, EventView, Level, Reading, ReadingCreator, Table, TableCreator,
 };
 use std::future::Future;
 use std::pin::pin;
 use std::task::Poll;
-use test::typed::analysis::{count, pause, ramp, summarize, version, watch, Accumulator, Checks};
+use test::typed::analysis::{
+    count, pause, ramp, summarize, sums, version, watch, Accumulator, Checks,
+};
 use wasm_shm::flat::{self, Assign, Creator, Error, Fill, View};
 use wasm_shm::{AttachOptions, Block, Buffer, CallError, Error as ShmError, MemoryBlock};
 
@@ -21,6 +23,7 @@ wit_bindgen::generate!({
 unsafe extern "C" {}
 
 type List<T> = flat::Vec<T, u32>;
+type Text = flat::String<u32>;
 
 fn reading<'a>(
     mut w: Creator<'a, Reading>,
@@ -37,6 +40,45 @@ fn reading<'a>(
         None => w.none(),
     })?;
     w.finish()
+}
+
+/// a map, and lists with a fixed length
+fn tables() {
+    let tables = Buffer::new(1024)
+        .fill(|mut w: Creator<'_, List<flat::Tuple2<Text, Table>>>| {
+            w.allocate(2)?;
+            for (name, first) in [("small", 1.0), ("large", 100.0)] {
+                w.push(|mut w| {
+                    w.set_0(|w| w.set(name))?;
+                    w.set_1(|mut w| {
+                        w.set_rows(|mut w| {
+                            w.push(|w| w.set([first; 3]))?;
+                            w.push(|w| w.set([first, 0.5, 0.0]))?;
+                            w.finish()
+                        })?;
+                        w.set_labels(|mut w| {
+                            w.push(|w| w.set("a"))?;
+                            w.push(|w| w.set(name))?;
+                            w.finish()
+                        })?;
+                        w.finish()
+                    })?;
+                    w.finish()
+                })?;
+            }
+            w.finish()
+        })
+        .unwrap();
+    let result = sums(&tables, &mut Buffer::new(256)).unwrap();
+    let lines = result.read(|v| {
+        let line = |(name, value): (View<'_, Text>, View<'_, flat::Tuple2<[f32; 2], Text>>)| {
+            let (sums, labels) = value.get();
+            let [a, b] = *sums.as_array().unwrap();
+            format!("{} {a} {b} {}", name.as_str(), labels.as_str())
+        };
+        v.iter().map(|e| line(e.get())).collect::<Vec<_>>()
+    });
+    println!("ok: sums {}", lines.unwrap().join(", "));
 }
 
 /// one line for all events
@@ -228,6 +270,8 @@ fn main() {
     })
     .unwrap();
     println!("ok: async function returned 20000 samples");
+
+    tables();
 
     wit_bindgen::block_on(waiting());
 

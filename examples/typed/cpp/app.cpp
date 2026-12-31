@@ -98,6 +98,40 @@ static std::string describe(const Block<flat::List<FlatEvent>> &block) {
   return result;
 }
 
+/// a map, and lists with a fixed length
+static void tables() {
+  // a `map` has the same layout as a list of tuples
+  using FlatTables = flat::List<flat::Tuple<flat::String, flat_types::test_typed_analysis::Table>>;
+  auto block = ok(Buffer(1024).Fill<FlatTables>([](flat::Writer &w, auto &list) {
+    auto *entry = w.Allocate(list, 2);
+    if (entry == nullptr)
+      return false;
+    for (auto [text, first] : {std::pair("small", 1.0f), std::pair("large", 100.0f)}) {
+      auto &[name, table] = *entry++;
+      w.Set(name, text);
+      for (float &value : table.rows[0])
+        value = first;
+      table.rows[1][0] = first;
+      table.rows[1][1] = 0.5f;
+      w.Set(table.labels[0], "a");
+      w.Set(table.labels[1], text);
+    }
+    return true;
+  }));
+  Buffer buffer(256);
+  auto result = ok(Sums(block, buffer));
+  auto access = ok(result.Read());
+  const char *separator = "ok: sums ";
+  for (const auto &[name, value] : *access) {
+    const auto &[sums, labels] = value;
+    std::printf("%s%s %g %g %s", separator, std::string(name.view()).c_str(),
+                static_cast<double>(sums[0]), static_cast<double>(sums[1]),
+                std::string(labels.view()).c_str());
+    separator = ", ";
+  }
+  std::puts("");
+}
+
 /// calls which have to wait in the callee, while it uses the memory
 static wit::Task<void> waiting() {
   Buffer storage(64), buffer(1024);
@@ -236,6 +270,8 @@ int main() {
     CHECK(samples->size() == 20000 && (*samples)[19999] == 9999.5f);
   }
   std::puts("ok: async function returned 20000 samples");
+
+  tables();
 
   waiting().get();
 

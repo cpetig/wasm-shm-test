@@ -152,6 +152,42 @@ filter_callback_code_t exports_test_typed_analysis_ramp_callback(filter_event_t 
   return FILTER_CALLBACK_CODE_EXIT;
 }
 
+// a `map` has the same layout as a list of tuples
+#define TABLES(name) filter_flat_list_tuple2_string_test_typed_analysis_table_##name
+#define SUMS(name) filter_flat_list_tuple2_string_tuple2_array2_f32_string_##name
+
+static bool fill_sums(filter_shm_writer_t *w, SUMS(t) *list, void *context) {
+  const TABLES(t) *tables = (const TABLES(t) *) context;
+  filter_flat_tuple2_string_tuple2_array2_f32_string_t *entry = SUMS(allocate)(w, list, tables->len);
+  if (entry == NULL) {
+    return false;
+  }
+  for (uint32_t i = 0; i < tables->len; ++i, ++entry) {
+    const filter_flat_tuple2_string_test_typed_analysis_table_t *source = &TABLES(data)(tables)[i];
+    filter_flat_string_set(w, &entry->f0, filter_flat_string_data(&source->f0), source->f0.len);
+    for (int row = 0; row < 2; ++row) {
+      const float *values = source->f1.rows.items[row].items;
+      entry->f1.f0.items[row] = values[0] + values[1] + values[2];
+    }
+    char text[64];
+    const filter_flat_string_t *labels = source->f1.labels.items;
+    int len = snprintf(text, sizeof(text), "%.*s+%.*s", (int) labels[0].len, filter_flat_string_data(&labels[0]),
+        (int) labels[1].len, filter_flat_string_data(&labels[1]));
+    filter_flat_string_set(w, &entry->f1.f1, text, (size_t) len);
+  }
+  return true;
+}
+
+void exports_test_typed_analysis_sums(TABLES(borrow_t) argument, buffer_t result_buffer, exports_test_typed_analysis_returned_t *ret) {
+  filter_shm_reader_t reader;
+  const TABLES(t) *tables;
+  check(TABLES(read)(argument, &reader, &tables));
+  check(SUMS(fill)(result_buffer, fill_sums, (void *) tables, ret));
+  filter_shm_close(&reader);
+  TABLES(drop_borrow)(argument);
+  test_shm_exchange_memory_block_drop_borrow(result_buffer);
+}
+
 void exports_test_typed_analysis_pause(bool active) {
   if (active) {
     filter_backpressure_inc();

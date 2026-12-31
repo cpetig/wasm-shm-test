@@ -39,6 +39,16 @@ interface analysis {
     /// arguments and the result has to remain accessible.
     watch: async func(samples: list<f32>, limit: future<f32>, checks: checks) -> list<event>;
 
+    /// two rows with their names, stored without an additional allocation
+    record table {
+        rows: list<list<f32, 3>, 2>,
+        labels: list<string, 2>,
+    }
+    type tables = map<string, table>;
+
+    /// The sums of both rows of each table, by the name of the table
+    sums: func(tables: tables) -> map<string, tuple<list<f32, 2>, string>>;
+
     /// Delay the start of async functions, their arguments are borrowed meanwhile
     pause: func(active: bool);
 

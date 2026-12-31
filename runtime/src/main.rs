@@ -1275,7 +1275,10 @@ fn main() -> anyhow::Result<()> {
             .wasm_component_model(true)
             .wasm_component_model_async(true)
             // used by the C library of wasi-sdk for wasm32-wasip3
-            .wasm_component_model_threading(true);
+            .wasm_component_model_threading(true)
+            // types which can be part of an interface, their contents are passed in shared memory
+            .wasm_component_model_map(true)
+            .wasm_component_model_fixed_length_lists(true);
 
         let engine = Engine::new(&config)?;
         // the composed component to run, see README

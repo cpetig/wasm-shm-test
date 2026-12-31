@@ -1,7 +1,7 @@
 //! Reads its arguments and creates its results in shared memory
 use exports::test::typed::analysis::{Checks, Guest, GuestAccumulator};
 use flat_types::test_typed_analysis::{
-    self as types, Event, EventCreator, Level, Reading, ReadingView,
+    self as types, Event, EventCreator, Level, Reading, ReadingView, Table, TableView,
 };
 use std::cell::RefCell;
 use wasm_shm::flat::{self, Assign, Fill, View};
@@ -18,6 +18,9 @@ struct Filter;
 
 type List<T> = flat::Vec<T, u32>;
 type Text = flat::String<u32>;
+/// a `map` has the same layout as a list of tuples
+type Tables = List<flat::Tuple2<Text, Table>>;
+type Sums = List<flat::Tuple2<Text, flat::Tuple2<[f32; 2], Text>>>;
 
 fn average(samples: &[f32]) -> f32 {
     samples.iter().sum::<f32>() / samples.len() as f32
@@ -87,6 +90,30 @@ impl Guest for Filter {
                     *sample = i as f32 * step;
                 }
             })
+        })
+    }
+
+    fn sums(tables: Input<'_, Tables>, result: Output<'_, Sums>) -> Result<Reply<Sums>, CallError> {
+        let tables = tables.view();
+        result.fill(|mut list| {
+            list.allocate(tables.count())?;
+            for (name, table) in tables.iter().map(|entry| entry.get()) {
+                let sum = |row: usize| {
+                    let row = table.rows().get(row).unwrap();
+                    row.as_array().expect("aligned").iter().sum()
+                };
+                let labels: Vec<_> = table.labels().iter().map(|l| l.as_str()).collect();
+                list.push(|mut w| {
+                    w.set_0(|w| w.set(name.as_str()))?;
+                    w.set_1(|mut w| {
+                        w.set_0(|w| w.set([sum(0), sum(1)]))?;
+                        w.set_1(|w| w.set(&labels.join("+")))?;
+                        w.finish()
+                    })?;
+                    w.finish()
+                })?;
+            }
+            list.finish()
         })
     }
 

@@ -212,6 +212,55 @@ static void cancel(app_subtask_status_t status, test_typed_analysis_future_f32_t
   }
 }
 
+// a `map` has the same layout as a list of tuples
+#define TABLES(name) app_flat_list_tuple2_string_test_typed_analysis_table_##name
+#define SUMS(name) app_flat_list_tuple2_string_tuple2_array2_f32_string_##name
+
+// a map, and lists with a fixed length
+static void tables(void) {
+  static const char *names[] = { "small", "large" };
+  static const float first[] = { 1, 100 };
+  app_shm_writer_t w;
+  buffer_t arguments = new_buffer(1024), buffer = new_buffer(256);
+  TABLES(t) *list;
+  TABLES(block_t) block;
+  OK(TABLES(create)(&w, lend(arguments), &list));
+  app_flat_tuple2_string_test_typed_analysis_table_t *entry = TABLES(allocate)(&w, list, 2);
+  for (int i = 0; entry != NULL && i < 2; ++i) {
+    app_flat_test_typed_analysis_table_t *table = &entry[i].f1;
+    app_flat_string_set(&w, &entry[i].f0, names[i], 5);
+    for (int column = 0; column < 3; ++column) {
+      table->rows.items[0].items[column] = first[i];
+    }
+    table->rows.items[1].items[0] = first[i];
+    table->rows.items[1].items[1] = 0.5f;
+    app_flat_string_set(&w, &table->labels.items[0], "a", 1);
+    app_flat_string_set(&w, &table->labels.items[1], names[i], 5);
+  }
+  OK(TABLES(publish)(&w, &block));
+
+  test_typed_analysis_returned_t returned;
+  SUMS(block_t) result;
+  test_typed_analysis_sums(TABLES(borrow)(block), lend(buffer), &returned);
+  OK(SUMS(receive)(lend(buffer), &returned, &result, NULL));
+  app_shm_reader_t reader;
+  const SUMS(t) *sums;
+  OK(SUMS(read)(SUMS(borrow)(result), &reader, &sums));
+  printf("ok: sums ");
+  for (uint32_t i = 0; i < sums->len; ++i) {
+    const app_flat_tuple2_string_tuple2_array2_f32_string_t *sum = &SUMS(data)(sums)[i];
+    printf("%s%.*s %g %g %.*s", i > 0 ? ", " : "", (int) sum->f0.len, app_flat_string_data(&sum->f0),
+        (double) sum->f1.f0.items[0], (double) sum->f1.f0.items[1],
+        (int) sum->f1.f1.len, app_flat_string_data(&sum->f1.f1));
+  }
+  puts("");
+  app_shm_close(&reader);
+  SUMS(drop)(result);
+  TABLES(drop)(block);
+  test_shm_exchange_memory_block_drop_own(arguments);
+  test_shm_exchange_memory_block_drop_own(buffer);
+}
+
 // calls which have to wait in the callee, while it uses the memory
 static void waiting(void) {
   static const float data[] = { 1, 2, 5, 1, 3 };
@@ -375,6 +424,8 @@ int main(void) {
     app_shm_close(&reader);
   }
   puts("ok: async function returned 20000 samples");
+
+  tables();
 
   waiting();
 

@@ -85,6 +85,30 @@ Ramp(uint32_t count, float step, Output<flat::List<float>> result) {
   });
 }
 
+// a `map` has the same layout as a list of tuples
+using FlatTables = flat::List<flat::Tuple<flat::String, flat_types::test_typed_analysis::Table>>;
+using FlatSums = flat::List<flat::Tuple<flat::String, flat::Tuple<flat::Array<float, 2>, flat::String>>>;
+
+std::expected<Reply<FlatSums>, CallError> Sums(Input<FlatTables> argument, Output<FlatSums> result) {
+  auto access = view(argument);
+  const FlatTables &tables = *access;
+  return result.Fill([&](flat::Writer &w, FlatSums &list) {
+    auto *entry = w.Allocate(list, tables.size());
+    if (entry == nullptr)
+      return false;
+    for (const auto &[name, table] : tables) {
+      w.Set(entry->Get<0>(), name);
+      auto &[sums, labels] = entry->Get<1>();
+      for (size_t i = 0; i < sums.size(); ++i)
+        sums[i] = std::accumulate(table.rows[i].begin(), table.rows[i].end(), 0.0f);
+      std::string text(table.labels[0].view());
+      w.Set(labels, text.append("+").append(table.labels[1].view()));
+      ++entry;
+    }
+    return true;
+  });
+}
+
 void Pause(bool active) {
   if (active)
     wit::backpressure_inc();
