@@ -323,12 +323,29 @@ struct exports_test_typed_analysis_accumulator_t {
   SAMPLES(block_t) latest;
 };
 
-exports_test_typed_analysis_own_accumulator_t exports_test_typed_analysis_constructor_accumulator(void) {
+static void append(exports_test_typed_analysis_accumulator_t *self, SAMPLES(borrow_t) argument) {
+  filter_shm_reader_t reader;
+  const SAMPLES(t) *samples;
+  check(SAMPLES(read)(argument, &reader, &samples));
+  if (samples->len > 0) {
+    self->all = (float *) realloc(self->all, (self->len + samples->len) * sizeof(float));
+    if (self->all == NULL) {
+      abort();
+    }
+    memcpy(self->all + self->len, SAMPLES(data)(samples), samples->len * sizeof(float));
+    self->len += samples->len;
+  }
+  filter_shm_close(&reader);
+}
+
+exports_test_typed_analysis_own_accumulator_t exports_test_typed_analysis_constructor_accumulator(SAMPLES(borrow_t) start) {
   exports_test_typed_analysis_accumulator_t *self =
       (exports_test_typed_analysis_accumulator_t *) calloc(1, sizeof(*self));
   if (self == NULL) {
     abort();
   }
+  append(self, start);
+  SAMPLES(drop_borrow)(start);
   return exports_test_typed_analysis_accumulator_new(self);
 }
 
@@ -347,19 +364,7 @@ void exports_test_typed_analysis_method_accumulator_add(exports_test_typed_analy
   }
   self->latest = SAMPLES(clone)(argument);
   self->has_latest = true;
-
-  filter_shm_reader_t reader;
-  const SAMPLES(t) *samples;
-  check(SAMPLES(read)(argument, &reader, &samples));
-  if (samples->len > 0) {
-    self->all = (float *) realloc(self->all, (self->len + samples->len) * sizeof(float));
-    if (self->all == NULL) {
-      abort();
-    }
-    memcpy(self->all + self->len, SAMPLES(data)(samples), samples->len * sizeof(float));
-    self->len += samples->len;
-  }
-  filter_shm_close(&reader);
+  append(self, argument);
   SAMPLES(drop_borrow)(argument);
 }
 
@@ -386,5 +391,30 @@ void exports_test_typed_analysis_method_accumulator_latest(exports_test_typed_an
   } else {
     check(SAMPLES(fill)(result_buffer, fill_empty, NULL, ret));
   }
+  test_shm_exchange_memory_block_drop_borrow(result_buffer);
+}
+
+static bool fill_joined(filter_shm_writer_t *w, filter_flat_string_t *text, void *context) {
+  const filter_flat_list_string_t *words = (const filter_flat_list_string_t *) context;
+  const filter_flat_string_t *word = filter_flat_list_string_data(words);
+  char joined[256];
+  int len = 0;
+  for (uint32_t i = 0; i < words->len && len < (int) sizeof(joined); ++i) {
+    len += snprintf(joined + len, sizeof(joined) - (size_t) len, "%s%.*s", i > 0 ? " " : "", (int) word[i].len, filter_flat_string_data(&word[i]));
+  }
+  if (len >= (int) sizeof(joined)) {
+    abort();
+  }
+  return filter_flat_string_set(w, text, joined, (size_t) len);
+}
+
+// the function which doesn't belong to an interface
+void exports_filter_join(filter_flat_list_string_borrow_t argument, filter_borrow_memory_block_t result_buffer, filter_returned_t *ret) {
+  filter_shm_reader_t reader;
+  const filter_flat_list_string_t *words;
+  check(filter_flat_list_string_read(argument, &reader, &words));
+  check(filter_flat_string_fill(result_buffer, fill_joined, (void *) words, ret));
+  filter_shm_close(&reader);
+  filter_flat_list_string_drop_borrow(argument);
   test_shm_exchange_memory_block_drop_borrow(result_buffer);
 }

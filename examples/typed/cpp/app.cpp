@@ -98,6 +98,27 @@ static std::string describe(const Block<flat::List<FlatEvent>> &block) {
   return result;
 }
 
+/// an argument of a constructor
+static Accumulator start(std::vector<float> samples) {
+  return Accumulator(ok(Buffer(64).Fill<flat::List<float>>(
+      [&](flat::Writer &w, auto &list) { return w.Copy(list, samples); })));
+}
+
+/// a function which doesn't belong to an interface, and a constructor
+static void other_functions() {
+  Buffer buffer(64);
+  auto words = ok(Buffer(64).Fill<flat::List<flat::String>>([](flat::Writer &w, auto &list) {
+    flat::String *word = w.Allocate(list, 2);
+    return word != nullptr && w.Set(word[0], "function") && w.Set(word[1], "of the world");
+  }));
+  {
+    auto text = ok(::app::Join(words, buffer));
+    std::printf("ok: %s\n", std::string(ok(text.Read())->view()).c_str());
+  }
+  Accumulator started = start({1, 2, 3});
+  CHECK(ok(ok(started.Samples(buffer)).Read())->size() == 3);
+}
+
 /// a map, and lists with a fixed length
 static void tables() {
   // a `map` has the same layout as a list of tuples
@@ -272,13 +293,14 @@ int main() {
   std::puts("ok: async function returned 20000 samples");
 
   tables();
+  other_functions();
 
   waiting().get();
 
   // methods, and passing a result on as an argument without touching it
   Buffer total(200000);
   {
-    Accumulator accumulator;
+    Accumulator accumulator = start({});
     CHECK(ok(ok(accumulator.Latest(small)).Read())->empty());
     accumulator.Add(ramp);
     accumulator.Add(ramp);
@@ -314,7 +336,7 @@ int main() {
     auto samples = ok(Buffer(std::move(*part)).Fill<flat::List<float>>([](flat::Writer &w, auto &list) {
       return w.Copy(list, std::vector<float>(9, 1.0f));
     }));
-    Accumulator accumulator;
+    Accumulator accumulator = start({});
     accumulator.Add(samples);
     CHECK(ok(samples.Read())->size() == 9);
   }
@@ -322,7 +344,7 @@ int main() {
 
   // the host reuses storage after detach, so memory doesn't grow with the number of calls
   {
-    Accumulator accumulator;
+    Accumulator accumulator = start({});
     accumulator.Add(ramp);
     accumulator.Add(ramp);
     const size_t pages = memory_pages();

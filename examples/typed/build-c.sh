@@ -27,7 +27,7 @@ build() {
         [ "$world" = app ] || cp cpp/exports-*.h "$dir"
     fi
     [ "$world" = app ] || flags+=(-mexec-model=reactor)
-    "$WIT_BINDGEN" "$lang" wit --world "$world" --shared-memory test:typed/analysis \
+    "$WIT_BINDGEN" "$lang" wit --world "$world" --shared-memory 'test:typed/analysis,$root' \
         --out-dir "$dir" >"$dir/generate.log" 2>&1 || { cat "$dir/generate.log" >&2; return 1; }
     "$compiler" "${flags[@]}" -g -Wall -Wextra -Werror -Wno-unused-parameter "-I$dir" \
         "$lang/$world.$lang" "$dir/$world.$lang" "$dir/${world}_component_type.o" \
@@ -52,6 +52,6 @@ file() {
     esac
 }
 for pair in rust-c rust-cpp c-rust c-c c-cpp cpp-rust cpp-c cpp-cpp; do
-    log=$(wasm-tools compose --skip-validation -o $RUST/typed-$pair.wasm \
-        "$(file ${pair%-*} app)" -d "$(file ${pair#*-} filter)" 2>&1) || { echo "$log" >&2; exit 1; }
+    log=$(wac plug -o $RUST/typed-$pair.wasm \
+        "$(file ${pair%-*} app)" --plug "$(file ${pair#*-} filter)" 2>&1) || { echo "$log" >&2; exit 1; }
 done

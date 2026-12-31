@@ -160,6 +160,11 @@ Watch(Input<flat::List<float>> samples, wit::FutureReader<float> limit_reader, C
   });
 }
 
+Accumulator::Accumulator(Input<flat::List<float>> start) {
+  auto access = view(start);
+  all_.assign(access->begin(), access->end());
+}
+
 void Accumulator::Dtor(Accumulator *self) { delete self; }
 
 void Accumulator::Add(Input<flat::List<float>> samples) {
@@ -183,3 +188,15 @@ Accumulator::Latest(Output<flat::List<float>> result) {
 }
 
 } // namespace exports::test::typed::analysis
+
+// the function which doesn't belong to an interface
+std::expected<Reply<flat::String>, CallError>
+exports::filter::Join(Input<flat::List<flat::String>> argument, Output<flat::String> result) {
+  auto words = view(argument);
+  return result.Fill([&](flat::Writer &w, flat::String &text) {
+    std::string joined;
+    for (const flat::String &word : *words)
+      joined.append(joined.empty() ? "" : " ").append(word.view());
+    return w.Set(text, joined);
+  });
+}

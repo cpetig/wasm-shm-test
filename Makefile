@@ -56,7 +56,8 @@ limit: pub-sub
 # (validation is skipped: main exports async wasi:cli/run)
 typed:
 	cd examples && cargo build --target wasm32-wasip3 -p typed-main -p typed-filter
-	wasm-tools compose --skip-validation -o $(EX)/typed.wasm $(EX)/typed-main.wasm -d $(EX)/filter.wasm
+	# wasm-tools compose doesn't connect functions which aren't part of an interface
+	wac plug -o $(EX)/typed.wasm $(EX)/typed-main.wasm --plug $(EX)/filter.wasm
 
 # the same in C and C++, in all combinations with Rust: needs wasi-sdk (WASI_SDK_PATH)
 typed-c: typed

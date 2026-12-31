@@ -1,5 +1,5 @@
 //! Reads its arguments and creates its results in shared memory
-use exports::test::typed::analysis::{Checks, Guest, GuestAccumulator};
+use exports::test::typed::analysis::{Checks, Guest as AnalysisGuest, GuestAccumulator};
 use flat_types::test_typed_analysis::{
     self as types, Event, EventCreator, Level, Reading, ReadingView, Table, TableView,
 };
@@ -11,7 +11,7 @@ use wit_bindgen::FutureReader;
 wit_bindgen::generate!({
     path: "../wit",
     world: "filter",
-    shared_memory: ["test:typed/analysis"],
+    shared_memory: ["test:typed/analysis", "$root"],
 });
 
 struct Filter;
@@ -30,7 +30,18 @@ fn samples<'a>(reading: &View<'a, Reading>) -> &'a [f32] {
     reading.samples().as_slice().expect("aligned")
 }
 
+// the function which doesn't belong to an interface
 impl Guest for Filter {
+    fn join(
+        words: Input<'_, List<Text>>,
+        result: Output<'_, Text>,
+    ) -> Result<Reply<Text>, CallError> {
+        let words: Vec<_> = words.view().iter().map(|word| word.as_str()).collect();
+        result.fill(|w| w.set(&words.join(" ")))
+    }
+}
+
+impl AnalysisGuest for Filter {
     type Accumulator = Accumulator;
 
     fn summarize(
@@ -186,8 +197,11 @@ struct Accumulator {
 }
 
 impl GuestAccumulator for Accumulator {
-    fn new() -> Self {
-        Self::default()
+    fn new(start: Input<'_, List<f32>>) -> Self {
+        Self {
+            all: RefCell::new(start.view().as_slice().expect("aligned").to_vec()),
+            ..Self::default()
+        }
     }
 
     fn add(&self, samples: Input<'_, List<f32>>) {

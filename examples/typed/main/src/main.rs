@@ -9,12 +9,12 @@ use test::typed::analysis::{
     count, pause, ramp, summarize, sums, version, watch, Accumulator, Checks,
 };
 use wasm_shm::flat::{self, Assign, Creator, Error, Fill, View};
-use wasm_shm::{AttachOptions, Block, Buffer, CallError, Error as ShmError, MemoryBlock};
+use wasm_shm::{AttachOptions, Block, Buffer, CallError, Error as ShmError};
 
 wit_bindgen::generate!({
     path: "../wit",
     world: "app",
-    shared_memory: ["test:typed/analysis"],
+    shared_memory: ["test:typed/analysis", "$root"],
 });
 
 // native build: the library of the callee, in any language
@@ -40,6 +40,29 @@ fn reading<'a>(
         None => w.none(),
     })?;
     w.finish()
+}
+
+/// an argument of a constructor
+fn new_accumulator(start: &[f32]) -> Accumulator {
+    let start = Buffer::new(64).fill(|w: Creator<'_, List<f32>>| w.copy_from_slice(start));
+    Accumulator::new(&start.unwrap())
+}
+
+/// a function which doesn't belong to an interface, and a constructor
+fn other_functions() {
+    let words = Buffer::new(64)
+        .fill(|mut w: Creator<'_, List<Text>>| {
+            w.allocate(2)?;
+            w.push(|w| w.set("function"))?;
+            w.push(|w| w.set("of the world"))?;
+            w.finish()
+        })
+        .unwrap();
+    let text = join(&words, &mut Buffer::new(64)).unwrap();
+    println!("ok: {}", text.read(|v| v.as_str().to_string()).unwrap());
+    let started = new_accumulator(&[1.0, 2.0, 3.0]);
+    let samples = started.samples(&mut Buffer::new(64)).unwrap();
+    assert_eq!(samples.read(|v| v.count()).unwrap(), 3);
 }
 
 /// a map, and lists with a fixed length
@@ -272,11 +295,12 @@ fn main() {
     println!("ok: async function returned 20000 samples");
 
     tables();
+    other_functions();
 
     wit_bindgen::block_on(waiting());
 
     // methods, and passing a result on as an argument without touching it
-    let accumulator = Accumulator::new();
+    let accumulator = new_accumulator(&[]);
     let none = accumulator.latest(&mut small).unwrap();
     assert_eq!(none.read(|v| v.count()).unwrap(), 0);
     accumulator.add(&ramp);
@@ -314,14 +338,14 @@ fn main() {
     let samples = Buffer::from(part)
         .fill(|w: Creator<'_, List<f32>>| w.copy_from_slice(&[1.0; 9]))
         .unwrap();
-    let accumulator = Accumulator::new();
+    let accumulator = new_accumulator(&[]);
     accumulator.add(&samples);
     assert_eq!(samples.read(|v| v.as_slice().unwrap().len()).unwrap(), 9);
     println!("ok: partition with an alignment of 4");
 
     // the host reuses storage after detach, so memory doesn't grow with the number of calls
     // (this attaches 160 kB in both components each time, but only checks the caller)
-    let accumulator = Accumulator::new();
+    let accumulator = new_accumulator(&[]);
     accumulator.add(&ramp);
     accumulator.add(&ramp);
     drop(all);

@@ -53,7 +53,7 @@ interface analysis {
     pause: func(active: bool);
 
     resource accumulator {
-        constructor();
+        constructor(start: list<f32>);
         add: func(samples: list<f32>);
         samples: func() -> list<f32>;
         /// the argument of the last `add`, empty before
@@ -63,8 +63,11 @@ interface analysis {
 
 world filter {
     export analysis;
+    /// functions which don't belong to an interface are selected by `$root`
+    export join: func(words: list<string>) -> string;
 }
 
 world app {
     import analysis;
+    import join: func(words: list<string>) -> string;
 }

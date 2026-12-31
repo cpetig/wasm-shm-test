@@ -18,8 +18,10 @@ class Accumulator : public wit::ResourceExportBase<Accumulator> {
 
 public:
   static void Dtor(Accumulator *self);
-  Accumulator() = default;
-  static Owned New() { return Owned(new Accumulator()); }
+  explicit Accumulator(::test::shm::exchange::Input<Samples_> start);
+  static Owned New(::test::shm::exchange::Input<Samples_> start) {
+    return Owned(new Accumulator(std::move(start)));
+  }
   void Add(::test::shm::exchange::Input<Samples_> samples);
   std::expected<::test::shm::exchange::Reply<Samples_>, wit::shm::CallError>
   Samples(::test::shm::exchange::Output<Samples_> result);

@@ -50,7 +50,7 @@ build() {
     else
         extra=("$runtime/wit_async_support.c")
     fi
-    "$WIT_BINDGEN" "$lang" wit --world "$world" --shared-memory test:typed/analysis --symmetric \
+    "$WIT_BINDGEN" "$lang" wit --world "$world" --shared-memory 'test:typed/analysis,$root' --symmetric \
         --out-dir "$dir" >"$dir/generate.log" 2>&1 || { cat "$dir/generate.log" >&2; return 1; }
     if [ "$world" = filter ]; then
         # helper functions have the same names in caller and callee

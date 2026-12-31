@@ -212,6 +212,51 @@ static void cancel(app_subtask_status_t status, test_typed_analysis_future_f32_t
   }
 }
 
+// an argument of a constructor
+static accumulator_t start(const float *data, size_t count) {
+  buffer_t buffer = new_buffer(64);
+  SAMPLES(block_t) samples = publish_samples(buffer, data, count);
+  accumulator_t result = test_typed_analysis_constructor_accumulator(SAMPLES(borrow)(samples));
+  SAMPLES(drop)(samples);
+  test_shm_exchange_memory_block_drop_own(buffer);
+  return result;
+}
+
+// a function which doesn't belong to an interface, and a constructor
+static void other_functions(void) {
+  app_shm_writer_t w;
+  buffer_t arguments = new_buffer(64), buffer = new_buffer(64);
+  app_flat_list_string_t *list;
+  app_flat_list_string_block_t words;
+  OK(app_flat_list_string_create(&w, lend(arguments), &list));
+  app_flat_string_t *word = app_flat_list_string_allocate(&w, list, 2);
+  if (word != NULL) {
+    app_flat_string_set(&w, &word[0], "function", 8);
+    app_flat_string_set(&w, &word[1], "of the world", 12);
+  }
+  OK(app_flat_list_string_publish(&w, &words));
+  app_returned_t returned;
+  app_join(app_flat_list_string_borrow(words), lend(buffer), &returned);
+  app_flat_string_block_t text;
+  OK(app_flat_string_receive(lend(buffer), &returned, &text, NULL));
+  app_shm_reader_t reader;
+  const app_flat_string_t *string;
+  OK(app_flat_string_read(app_flat_string_borrow(text), &reader, &string));
+  printf("ok: %.*s\n", (int) string->len, app_flat_string_data(string));
+  app_shm_close(&reader);
+  app_flat_string_drop(text);
+  app_flat_list_string_drop(words);
+
+  static const float data[] = { 1, 2, 3 };
+  accumulator_t started = start(data, 3);
+  SAMPLES(block_t) samples = all_samples(started, buffer);
+  CHECK(samples_count(samples) == 3);
+  SAMPLES(drop)(samples);
+  test_typed_analysis_accumulator_drop_own(started);
+  test_shm_exchange_memory_block_drop_own(arguments);
+  test_shm_exchange_memory_block_drop_own(buffer);
+}
+
 // a `map` has the same layout as a list of tuples
 #define TABLES(name) app_flat_list_tuple2_string_test_typed_analysis_table_##name
 #define SUMS(name) app_flat_list_tuple2_string_tuple2_array2_f32_string_##name
@@ -426,11 +471,12 @@ int main(void) {
   puts("ok: async function returned 20000 samples");
 
   tables();
+  other_functions();
 
   waiting();
 
   // methods, and passing a result on as an argument without touching it
-  accumulator_t accumulator = test_typed_analysis_constructor_accumulator();
+  accumulator_t accumulator = start(NULL, 0);
   SAMPLES(block_t) block = latest_samples(accumulator, small);
   CHECK(samples_count(block) == 0);
   SAMPLES(drop)(block);
@@ -466,7 +512,7 @@ int main(void) {
   puts("ok: argument kept and returned without a copy, free after the last lease");
 
   // caller and callee also agree on a less aligned part of a block
-  accumulator = test_typed_analysis_constructor_accumulator();
+  accumulator = start(NULL, 0);
   {
     static const float ones[9] = { 1, 1, 1, 1, 1, 1, 1, 1, 1 };
     buffer_t whole = new_buffer(8192), part;
@@ -486,7 +532,7 @@ int main(void) {
   puts("ok: partition with an alignment of 4");
 
   // the host reuses storage after detach, so memory doesn't grow with the number of calls
-  accumulator = test_typed_analysis_constructor_accumulator();
+  accumulator = start(NULL, 0);
   add(accumulator, ramp_block);
   add(accumulator, ramp_block);
   size_t pages = memory_pages();
