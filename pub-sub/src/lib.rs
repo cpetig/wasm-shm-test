@@ -48,8 +48,6 @@ impl LockTable {
 enum Kind {
     // frees the storage
     Root,
-    // the storage belongs to someone else (`create-local`)
-    Local,
     // keeps the parent's storage alive, and the range is registered
     // in the parent while this block lives (see Drop)
     Partition(Arc<MyMemory>, u32),
@@ -333,7 +331,6 @@ impl Drop for MyMemory {
             Kind::Root => unsafe {
                 std::alloc::dealloc(self.address, storage_layout(self.capacity))
             },
-            Kind::Local => {}
             // last handle of a partition is gone: its range is free again
             Kind::Partition(parent, start) => {
                 let mut list = parent.partitions.lock().unwrap();
@@ -450,15 +447,6 @@ impl exchange::GuestMemoryBlock for Arc<MyMemory> {
     }
     fn add_storage(_buffer: MemoryArea) -> Result<(), Error> {
         todo!()
-    }
-    fn create_local(buffer: MemoryArea) -> MemoryBlock {
-        MemoryBlock::new(MyMemory::with(
-            buffer.addr.take_handle() as *mut u8,
-            buffer.size,
-            true,
-            Default::default(),
-            Kind::Local,
-        ))
     }
     fn clone(&self) -> MemoryBlock {
         // shares the Arc, so rights and attach state are shared with the clone

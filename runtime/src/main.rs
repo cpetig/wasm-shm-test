@@ -1213,13 +1213,6 @@ mod myshm {
         Ok((Ok(()),))
     }
 
-    fn create_local<T: WasiView>(
-        _ctx: StoreContextMut<'_, T>,
-        (_area,): (WrappedArea,),
-    ) -> wasmtime::Result<(Resource<MyMemory>,)> {
-        todo!()
-    }
-
     fn mem_clone<T: WasiView + IoView>(
         mut ctx: StoreContextMut<'_, T>,
         (objid,): (Resource<MyMemory>,),
@@ -1262,7 +1255,6 @@ mod myshm {
         shm.func_wrap("[method]memory-block.read", read::<T>)?;
         shm.func_wrap("[static]memory-block.optimum-size", optimum_size::<T>)?;
         shm.func_wrap("[static]memory-block.add-storage", add_storage::<T>)?;
-        shm.func_wrap("[static]memory-block.create-local", create_local::<T>)?;
         Ok(())
     }
 }

@@ -975,35 +975,6 @@ pub mod test {
                     }
                 }
             }
-            impl MemoryBlock {
-                #[allow(unused_unsafe, clippy::all)]
-                /// optional: create a buffer local to this linear memory
-                /// likely superceded by create-partition (which works on wasm as well)
-                #[allow(async_fn_in_trait)]
-                pub fn create_local(buffer: MemoryArea) -> MemoryBlock {
-                    unsafe {
-                        let MemoryArea { addr: addr0, size: size0 } = &buffer;
-                        #[cfg_attr(not(target_arch = "wasm32"), link(name = "pub_sub"))]
-                        #[link(wasm_import_module = "test:shm/exchange")]
-                        unsafe extern "C" {
-                            #[allow(non_snake_case)]
-                            #[cfg_attr(
-                                target_arch = "wasm32",
-                                link_name = "[static]memory-block.create-local"
-                            )]
-                            fn testX3AshmX2FexchangeX00X5BstaticX5Dmemory_blockX2Ecreate_local(
-                                arg0: *mut u8,
-                                arg1: i32,
-                            ) -> *mut u8;
-                        }
-                        let ret = testX3AshmX2FexchangeX00X5BstaticX5Dmemory_blockX2Ecreate_local(
-                            (addr0).take_handle() as *mut u8,
-                            _rt::as_i32(size0),
-                        );
-                        MemoryBlock::from_handle(ret as usize)
-                    }
-                }
-            }
         }
         #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
         pub mod pub_sub {
@@ -1540,10 +1511,7 @@ pub mod wit_stream {
                 super::super::test::shm::exchange::MemoryBlock::from_handle(l0 as usize)
             }
         }
-        unsafe fn lower(
-            value: super::super::test::shm::pub_sub::MemoryBlock,
-            ptr: *mut u8,
-        ) {
+        unsafe fn lower(value: super::super::test::shm::pub_sub::MemoryBlock, ptr: *mut u8) {
             unsafe {
                 *ptr.add(0).cast::<*mut u8>() = (value).take_handle() as *mut u8;
             }
@@ -1586,9 +1554,9 @@ pub mod wit_stream {
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 1828] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xa7\x0d\x01A\x02\x01\
-A\x07\x01B5\x04\0\x07address\x03\x01\x01y\x04\0\x05bytes\x03\0\x01\x01r\x02\x05s\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 1777] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xf4\x0c\x01A\x02\x01\
+A\x07\x01B3\x04\0\x07address\x03\x01\x01y\x04\0\x05bytes\x03\0\x01\x01r\x02\x05s\
 tart\x02\x03end\x02\x04\0\x12initialized-region\x03\0\x03\x01i\0\x01r\x02\x04add\
 r\x05\x04size\x02\x04\0\x0bmemory-area\x03\0\x06\x01n\x02\x05write\x06shared\x04\
 \0\x0eattach-options\x03\0\x08\x01m\x09\x0ano-storage\x04busy\x0awrong-size\x08i\
@@ -1611,22 +1579,21 @@ j\x01\x0f\x01\x0b\x01@\x04\x04self\x13\x05start\x02\x04size\x02\x04mode\x09\0\x1
 \0\x1a[method]memory-block.lease\x01!\x01@\x01\x04self\x13\0\x0d\x04\0\x1b[metho\
 d]memory-block.layout\x01\"\x01C\x01\x04self\x13\x01\0\x04\0\x1d[method]memory-b\
 lock.released\x01#\x01@\x02\x04self\x13\x04dest\x07\0\x19\x04\0\x19[method]memor\
-y-block.read\x01$\x01@\x01\x06buffer\x07\0\x0f\x04\0![static]memory-block.create\
--local\x01%\x03\0\x11test:shm/exchange\x05\0\x02\x03\0\0\x0cmemory-block\x02\x03\
-\0\0\x05bytes\x02\x03\0\0\x05error\x01B\x1d\x02\x03\x02\x01\x01\x04\0\x0cmemory-\
-block\x03\0\0\x02\x03\x02\x01\x02\x04\0\x05bytes\x03\0\x02\x02\x03\x02\x01\x03\x04\
-\0\x05error\x03\0\x04\x04\0\x0asubscriber\x03\x01\x04\0\x09publisher\x03\x01\x01\
-h\x06\x01i\x01\x01f\x01\x09\x01@\x02\x04self\x08\x05queuey\0\x0a\x04\0\x1d[metho\
-d]subscriber.get-stream\x01\x0b\x01i\x06\x01@\x01\x08original\x08\0\x0c\x04\0\x18\
-[static]subscriber.clone\x01\x0d\x01i\x07\x01@\x02\x08elementsy\x0celement-size\x03\
-\0\x0e\x04\0\x16[constructor]publisher\x01\x0f\x01h\x07\x01@\x01\x04self\x10\0\x0c\
-\x04\0\x1d[method]publisher.subscribers\x01\x11\x01@\x02\x04self\x10\x05queuey\0\
-\x0a\x04\0\x1c[method]publisher.get-stream\x01\x12\x01C\x01\x04self\x10\0\x09\x04\
-\0\x1a[method]publisher.allocate\x01\x13\x01j\0\x01\x05\x01C\x02\x04self\x10\x05\
-value\x09\0\x14\x04\0\x19[method]publisher.publish\x01\x15\x03\0\x10test:shm/pub\
--sub\x05\x04\x04\0\x0ftest:shm/client\x04\0\x0b\x0c\x01\0\x06client\x03\0\0\0G\x09\
-producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.264.0\x10wit-bindgen-rus\
-t\x060.64.1";
+y-block.read\x01$\x03\0\x11test:shm/exchange\x05\0\x02\x03\0\0\x0cmemory-block\x02\
+\x03\0\0\x05bytes\x02\x03\0\0\x05error\x01B\x1d\x02\x03\x02\x01\x01\x04\0\x0cmem\
+ory-block\x03\0\0\x02\x03\x02\x01\x02\x04\0\x05bytes\x03\0\x02\x02\x03\x02\x01\x03\
+\x04\0\x05error\x03\0\x04\x04\0\x0asubscriber\x03\x01\x04\0\x09publisher\x03\x01\
+\x01h\x06\x01i\x01\x01f\x01\x09\x01@\x02\x04self\x08\x05queuey\0\x0a\x04\0\x1d[m\
+ethod]subscriber.get-stream\x01\x0b\x01i\x06\x01@\x01\x08original\x08\0\x0c\x04\0\
+\x18[static]subscriber.clone\x01\x0d\x01i\x07\x01@\x02\x08elementsy\x0celement-s\
+ize\x03\0\x0e\x04\0\x16[constructor]publisher\x01\x0f\x01h\x07\x01@\x01\x04self\x10\
+\0\x0c\x04\0\x1d[method]publisher.subscribers\x01\x11\x01@\x02\x04self\x10\x05qu\
+euey\0\x0a\x04\0\x1c[method]publisher.get-stream\x01\x12\x01C\x01\x04self\x10\0\x09\
+\x04\0\x1a[method]publisher.allocate\x01\x13\x01j\0\x01\x05\x01C\x02\x04self\x10\
+\x05value\x09\0\x14\x04\0\x19[method]publisher.publish\x01\x15\x03\0\x10test:shm\
+/pub-sub\x05\x04\x04\0\x0ftest:shm/client\x04\0\x0b\x0c\x01\0\x06client\x03\0\0\0\
+G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.264.0\x10wit-bindge\
+n-rust\x060.64.1";
 #[cfg(not(target_family = "wasm"))]
 const _: () = {
     #[unsafe(export_name = "__wit_bindgen_world_testX3AshmX2Fclient")]

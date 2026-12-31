@@ -161,10 +161,6 @@ interface exchange {
         // `wrong-size` if the destination is too small, `busy` as for attach
         read: func(dest: memory-area) -> result<_, error>;
 
-        // optional: create a buffer local to this linear memory
-        // likely superceded by create-partition (which works on wasm as well)
-        create-local: static func(buffer: memory-area) -> memory-block;
-
         // the CM implicitely creates a destructor called "drop"
     }
 

@@ -74,7 +74,6 @@ The interface in short (`test:shm/exchange`, see the comments in
 | `released()` | async, wait until there is no attachment, lease or partition of this block |
 | `read(area)` | copy the valid bytes instead of attaching the block, often faster for small ones |
 | `layout()` | size, valid bytes, alignment (8, only partitions can have less), and whether to prefer `attach` over `read` |
-| `create-local(area)` | wrap local memory as a block (native build only, likely superseded by `create-partition`) |
 
 Every handle carries rights. The constructor gives read-write, `clone` keeps
 the rights, and attaching a read-only handle with `write` fails with
@@ -409,7 +408,6 @@ This is a proof of concept. **Don't use the runtime in production.**
 - Mapping replaces the pages of the donated region. Whatever the guest stored
   there before is hidden while a block is attached, which is why storage must
   be dedicated to attachments.
-- `create-local` is only implemented in the native build.
 - `examples/bench` is only built for wasm so far.
 - `publish` doesn't wait for slow subscribers, they lose the oldest messages. There is no
   option to wait for them instead. Blocking attachments are a planned extension.
