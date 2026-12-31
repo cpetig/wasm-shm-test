@@ -15,4 +15,4 @@ pub use client::test::shm::pub_sub::{Publisher, Subscriber};
 /// flat (position independent) data types, the contents of a typed [`Block`]
 pub use flat;
 mod typed;
-pub use typed::{Block, Buffer, CallError, Input, Output, ReadGuard, Reply, Stream, Topic};
+pub use typed::{Block, Buffer, CallError, Future, Input, Output, ReadGuard, Reply, Stream, Topic};

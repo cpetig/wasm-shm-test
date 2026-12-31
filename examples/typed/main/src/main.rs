@@ -6,10 +6,12 @@ use std::future::Future;
 use std::pin::pin;
 use std::task::Poll;
 use test::typed::analysis::{
-    count, pause, ramp, summarize, sums, version, watch, Accumulator, Checks,
+    count, delayed, gather, pause, ramp, summarize, sums, version, watch, Accumulator, Checks,
 };
 use wasm_shm::flat::{self, Assign, Creator, Error, Fill, View};
-use wasm_shm::{AttachOptions, Block, Buffer, CallError, Error as ShmError};
+use wasm_shm::{
+    AttachOptions, Block, Buffer, CallError, Error as ShmError, Future as ShmFuture, Stream,
+};
 
 wit_bindgen::generate!({
     path: "../wit",
@@ -126,6 +128,45 @@ fn describe(events: Block<List<Event>>) -> String {
     };
     let events = events.read(|v| v.iter().map(event).collect::<Vec<_>>());
     events.expect("valid events").join(", ")
+}
+
+fn text(text: &str) -> Block<Text> {
+    let block = Buffer::new(64).fill(|w: Creator<'_, Text>| w.set(text));
+    block.unwrap()
+}
+
+/// streams and futures inside of other types, each of their elements is a block
+async fn nested() {
+    let mut buffer = Buffer::new(64);
+    let (mut words, reader) = wit_stream::new::<MemoryBlock>();
+    let (last, last_reader) = wit_future::new::<MemoryBlock>(|| unreachable!());
+    let write = async move {
+        for word in ["a stream", "and a future"] {
+            let unsent = words.write_one(text(word).into_memory_block()).await;
+            assert!(unsent.is_none());
+        }
+        drop(words);
+        last.write(text("in a tuple").into_memory_block())
+            .await
+            .expect("the callee reads the last word");
+    };
+    let parts = (Stream::new(reader), Some(ShmFuture::new(last_reader)));
+    let ((), result) = futures::join!(write, gather(parts, &mut buffer));
+    let result = result.unwrap().read(|v| v.as_str().to_string());
+    println!("ok: {}", result.unwrap());
+
+    // without the optional future
+    let (words, reader) = wit_stream::new::<MemoryBlock>();
+    drop(words);
+    let result = gather((Stream::new(reader), None), &mut buffer).await;
+    assert!(result.unwrap().read(|v| v.as_str().is_empty()).unwrap());
+
+    // the callee writes the value after it returned
+    let (count, later) = delayed(&text("later")).await;
+    let later = later.get().await.read(|v| v.as_str().to_string());
+    println!("ok: {count} bytes {}", later.unwrap());
+    // not interested
+    let _ = delayed(&text("ignored")).await;
 }
 
 /// calls which have to wait in the callee, while it uses the memory
@@ -298,6 +339,7 @@ fn main() {
     other_functions();
 
     wit_bindgen::block_on(waiting());
+    wit_bindgen::block_on(nested());
 
     // methods, and passing a result on as an argument without touching it
     let accumulator = new_accumulator(&[]);

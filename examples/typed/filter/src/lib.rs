@@ -5,7 +5,7 @@ use flat_types::test_typed_analysis::{
 };
 use std::cell::RefCell;
 use wasm_shm::flat::{self, Assign, Fill, View};
-use wasm_shm::{Block, CallError, Input, Output, Reply};
+use wasm_shm::{Block, CallError, Future, Input, Output, Reply, Stream};
 use wit_bindgen::FutureReader;
 
 wit_bindgen::generate!({
@@ -126,6 +126,32 @@ impl AnalysisGuest for Filter {
             }
             list.finish()
         })
+    }
+
+    async fn gather(
+        (mut words, last): (Stream<Text>, Option<Future<Text>>),
+        result: Output<'_, Text>,
+    ) -> Result<Reply<Text>, CallError> {
+        let mut all = Vec::new();
+        while let Some(word) = words.next().await {
+            all.push(word.read(|v| v.as_str().to_string())?);
+        }
+        if let Some(last) = last {
+            all.push(last.get().await.read(|v| v.as_str().to_string())?);
+        }
+        result.fill(|w| w.set(&all.join(" ")))
+    }
+
+    async fn delayed(text: Input<'_, Text>) -> (u32, Future<Text>) {
+        let count = text.view().as_str().len() as u32;
+        // stays leased after the end of this call
+        let block = text.to_block();
+        let (writer, reader) = wit_future::new::<MemoryBlock>(|| unreachable!("always written"));
+        wit_bindgen::spawn(async move {
+            // an error if the caller isn't interested
+            let _ = writer.write(block.into_memory_block()).await;
+        });
+        (count, Future::new(reader))
     }
 
     fn pause(active: bool) {

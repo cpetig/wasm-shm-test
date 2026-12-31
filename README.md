@@ -270,7 +270,9 @@ while let Some(block) = stream.next().await {
 - `Topic` uses the [`pub-sub`](pub-sub) component, so this has to be part of the composition.
 - The component model only sees `stream<memory-block>`. So composing doesn't notice if the types differ, but reading does:
   the contents are checked against the type of the reader.
-- State shared by several calls of a component needs a `static`: with `wasm32-wasip3` each task has its own `thread_local!`.
+- State shared by several calls of a component needs a `static`: with `wasm32-wasip3` each task has its own `thread_local!` in
+  Rust. In C and C++ (wasi-sdk 35) all tasks share the `_Thread_local` variables instead, so state of a single task belongs to
+  `<world>_context_set_0` in C, or into the coroutine in C++.
 
 ### Rules for all languages
 
@@ -284,10 +286,20 @@ while let Some(block) = stream.next().await {
   crate `wasm-shm` for Rust, the generated file `wit_shm.h` for C++, and included for C.
 - The option changes the type of the component, so **both sides have to
   select the same functions**. Composing fails otherwise.
-- `stream<T>` is supported as a whole parameter or result, but not inside of other types.
-- Not implemented, reported as an error: `map` and fixed-length lists inside of
-  shared data, records with more than 32 fields, tuples with more than 16
-  elements, constructors, and functions directly inside of a world. Handles, streams and futures inside of
+- Functions directly inside of a world are selected by `$root` (all) or `$root#name`, for example
+  `--shared-memory 'test:typed/analysis,$root'`. In Rust `generate!` then defines `MemoryBlock` and `Returned` next to
+  your code, so don't import them from `wasm_shm` as well.
+- A `map<K, V>` has the same layout and type as `list<tuple<K, V>>`. The order is the one of the writer, and
+  nobody checks for duplicate keys.
+- A list with a fixed length is stored in place, without an offset: `[T; N]` in Rust, `wit::flat::Array<T, N>` in C++, and
+  a struct with the array `items` in C.
+- A `future<T>` works like a `stream<T>` with a single block: `future.get().await` in Rust, `co_await future.Get()` in C++. To send
+  one create a future of a `MemoryBlock` and write `block.into_memory_block()` (`T_into_memory_block` in C).
+- Streams and futures can be a part of `option`, `result` and `tuple`, for example
+  `tuple<stream<string>, option<future<string>>>`. These types are passed as usual, and only the elements are blocks. So the
+  other parts can't contain a list or string: `tuple<stream<string>, string>` is an error, use two parameters instead.
+- Not implemented, reported as an error: streams and futures inside of a `record`, `variant` or list, or of another stream or
+  future, records with more than 32 fields, and tuples with more than 16 elements. Handles, streams and futures inside of
   shared data need support by the host.
 
 DESIGN.md has the [details and the open points](DESIGN.md#draft-a-shared-memory-canonical-option)
@@ -326,7 +338,8 @@ instead of copying.
 
 Prerequisites: a nightly Rust toolchain with the `wasm32-wasip3` target
 (`rustup target add wasm32-wasip3`),
-[`wasm-tools`](https://github.com/bytecodealliance/wasm-tools), and the
+[`wasm-tools`](https://github.com/bytecodealliance/wasm-tools),
+[`wac`](https://github.com/bytecodealliance/wac) (`wasm-tools compose` can't connect functions directly inside of a world), and the
 submodules (`git submodule update --init --recursive`).
 
 ```sh

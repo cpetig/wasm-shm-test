@@ -373,14 +373,16 @@ the component remains `list<reading>`. That is what the rewriting can't provide:
    only means something to one component. Either the host translates it when
    publishing, or handles are passed separately and the data refers to them by
    position.
-5. **`future<string>`**, and streams inside of other types. Streams are blocks sent one by one, see
-   [Topics](#topics-streams-of-leases).
+5. **Streams inside of named types.** The generators replace each element of a stream or future by a block, also inside of `option`,
+   `result` and `tuple` (see [Topics](#topics-streams-of-leases)). A `record` or `variant` containing one would need a second
+   version of this type.
 6. **Old data for a writer.** Whoever gets a block to write to it can see its previous contents, for example the callee in the
-   buffer for the result. Readers can't, see [Old data](#old-data).
+   buffer for the result. This is intentional: with several readers the writer has to consume the objects inside of the
+   buffer. Readers can't see old data, see [Old data](#old-data).
 7. **Shared pages.** Locks are per byte, but mappings are per page. A component
    writing to a partition can also reach its neighbors in the same page, even if
    they are leased. Between components which don't trust each other partitions
-   have to be page aligned.
+   have to be page aligned. This is a decision of the system design, individual components can't solve it.
 8. **Built-ins.** `attach`, `detach`, `read` and `add-storage` refer to a linear
    memory, so they should be canonical built-ins with a `memory` option instead of
    functions of a host interface.

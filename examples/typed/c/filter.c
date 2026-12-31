@@ -208,14 +208,8 @@ struct watch_task {
   filter_waitable_set_t set;
 };
 
-#ifdef __wasm_libcall_thread_context__
-static _Thread_local struct watch_task *current_task = NULL;
-static void set_task(struct watch_task *task) { current_task = task; }
-static struct watch_task *get_task(void) { return current_task; }
-#else
-static void set_task(struct watch_task *task) { filter_context_set_0(task); }
-static struct watch_task *get_task(void) { return (struct watch_task *) filter_context_get_0(); }
-#endif
+static void set_task(void *task) { filter_context_set_0(task); }
+static void *get_task(void) { return filter_context_get_0(); }
 
 // Without `events` this only counts them
 static uint32_t find_crossings(const struct watch_task *task, event_t *events) {
@@ -306,7 +300,7 @@ filter_callback_code_t exports_test_typed_analysis_watch(SAMPLES(borrow_t) sampl
 }
 
 filter_callback_code_t exports_test_typed_analysis_watch_callback(filter_event_t *event) {
-  struct watch_task *task = get_task();
+  struct watch_task *task = (struct watch_task *) get_task();
   set_task(NULL);
   filter_waitable_join(task->future, 0);
   bool cancelled = event->event == FILTER_EVENT_CANCEL;
@@ -314,6 +308,178 @@ filter_callback_code_t exports_test_typed_analysis_watch_callback(filter_event_t
     exports_test_typed_analysis_future_f32_cancel_read(task->future);
   }
   return finish_watch(task, cancelled);
+}
+
+#define STREAM(name) exports_test_typed_analysis_stream_own_memory_block_##name
+#define FUTURE(name) exports_test_typed_analysis_future_own_memory_block_##name
+typedef exports_test_typed_analysis_tuple2_stream_own_memory_block_option_future_own_memory_block_t parts_t;
+
+struct gather_task {
+  parts_t parts;
+  bool end_of_stream;
+  exports_test_typed_analysis_own_memory_block_t block; // of the pending read
+  char text[256];
+  size_t len;
+  buffer_t result_buffer;
+  filter_waitable_set_t set;
+};
+
+// natively this is a pointer
+static uintptr_t gather_source(const struct gather_task *task) {
+  return task->end_of_stream ? task->parts.f1.val : task->parts.f0;
+}
+
+// The read ended: use the block, if there is one
+static void gather_received(struct gather_task *task, filter_waitable_status_t status) {
+  filter_waitable_state_t state = FILTER_WAITABLE_STATE(status);
+  bool received = task->end_of_stream ? state == FILTER_WAITABLE_COMPLETED : FILTER_WAITABLE_COUNT(status) > 0;
+  if (received) {
+    filter_flat_string_block_t block = filter_flat_string_from_memory_block(task->block);
+    filter_shm_reader_t reader;
+    const filter_flat_string_t *word;
+    check(filter_flat_string_read(filter_flat_string_borrow(block), &reader, &word));
+    if (task->len + word->len + 1 > sizeof(task->text)) {
+      abort();
+    }
+    if (task->len > 0) {
+      task->text[task->len++] = ' ';
+    }
+    if (word->len > 0) {
+      memcpy(task->text + task->len, filter_flat_string_data(word), word->len);
+    }
+    task->len += word->len;
+    filter_shm_close(&reader);
+    filter_flat_string_drop(block);
+  }
+  if (task->end_of_stream) {
+    task->parts.f1.is_some = false;
+    FUTURE(drop_readable)(task->parts.f1.val);
+  } else if (state == FILTER_WAITABLE_DROPPED) {
+    task->end_of_stream = true;
+    STREAM(drop_readable)(task->parts.f0);
+  }
+}
+
+static bool fill_gathered(filter_shm_writer_t *w, filter_flat_string_t *text, void *context) {
+  const struct gather_task *task = (const struct gather_task *) context;
+  return filter_flat_string_set(w, text, task->text, task->len);
+}
+
+static void gather_free(struct gather_task *task) {
+  test_shm_exchange_memory_block_drop_borrow(task->result_buffer);
+  if (task->set != 0) {
+    filter_waitable_set_drop(task->set);
+  }
+  free(task);
+}
+
+// Read until this has to wait, or until everything is there
+static filter_callback_code_t gather_continue(struct gather_task *task) {
+  while (!task->end_of_stream || task->parts.f1.is_some) {
+    filter_waitable_status_t status = task->end_of_stream
+        ? FUTURE(read)(task->parts.f1.val, &task->block)
+        : STREAM(read)(task->parts.f0, &task->block, 1);
+    if (status == FILTER_WAITABLE_STATUS_BLOCKED) {
+      if (task->set == 0) {
+        task->set = filter_waitable_set_new();
+      }
+      filter_waitable_join(gather_source(task), task->set);
+      set_task(task);
+      return FILTER_CALLBACK_CODE_WAIT(task->set);
+    }
+    gather_received(task, status);
+  }
+  exports_test_typed_analysis_returned_t ret;
+  check(filter_flat_string_fill(task->result_buffer, fill_gathered, task, &ret));
+  gather_free(task);
+  exports_test_typed_analysis_gather_return(ret);
+  return FILTER_CALLBACK_CODE_EXIT;
+}
+
+filter_callback_code_t exports_test_typed_analysis_gather(parts_t *parts, buffer_t result_buffer) {
+  struct gather_task *task = (struct gather_task *) calloc(1, sizeof(*task));
+  if (task == NULL) {
+    abort();
+  }
+  task->parts = *parts;
+  task->result_buffer = result_buffer;
+  return gather_continue(task);
+}
+
+filter_callback_code_t exports_test_typed_analysis_gather_callback(filter_event_t *event) {
+  struct gather_task *task = (struct gather_task *) get_task();
+  set_task(NULL);
+  filter_waitable_join(gather_source(task), 0);
+  if (event->event != FILTER_EVENT_CANCEL) {
+    gather_received(task, event->code);
+    return gather_continue(task);
+  }
+  // a block could have arrived in the meantime
+  gather_received(task, task->end_of_stream ? FUTURE(cancel_read)(task->parts.f1.val)
+                                            : STREAM(cancel_read)(task->parts.f0));
+  if (!task->end_of_stream) {
+    STREAM(drop_readable)(task->parts.f0);
+  }
+  if (task->parts.f1.is_some) {
+    FUTURE(drop_readable)(task->parts.f1.val);
+  }
+  gather_free(task);
+  filter_task_cancel();
+  return FILTER_CALLBACK_CODE_EXIT;
+}
+
+struct delayed_task {
+  FUTURE(writer_t) writer;
+  exports_test_typed_analysis_own_memory_block_t block;
+  filter_waitable_set_t set;
+};
+
+static filter_callback_code_t finish_delayed(struct delayed_task *task, filter_waitable_status_t status) {
+  if (FILTER_WAITABLE_STATE(status) != FILTER_WAITABLE_COMPLETED) {
+    // the caller isn't interested, so the block still belongs to this component
+    test_shm_exchange_memory_block_drop_own(task->block);
+  }
+  FUTURE(drop_writable)(task->writer);
+  if (task->set != 0) {
+    filter_waitable_set_drop(task->set);
+  }
+  free(task);
+  return FILTER_CALLBACK_CODE_EXIT;
+}
+
+filter_callback_code_t exports_test_typed_analysis_delayed(filter_flat_string_borrow_t text) {
+  struct delayed_task *task = (struct delayed_task *) calloc(1, sizeof(*task));
+  if (task == NULL) {
+    abort();
+  }
+  filter_shm_reader_t reader;
+  const filter_flat_string_t *string;
+  exports_test_typed_analysis_tuple2_u32_future_own_memory_block_t ret;
+  check(filter_flat_string_read(text, &reader, &string));
+  ret.f0 = string->len;
+  filter_shm_close(&reader);
+  // stays leased after the end of this call
+  task->block = filter_flat_string_into_memory_block(filter_flat_string_clone(text));
+  filter_flat_string_drop_borrow(text);
+  ret.f1 = FUTURE(new)(&task->writer);
+  exports_test_typed_analysis_delayed_return(ret);
+
+  filter_waitable_status_t status = FUTURE(write)(task->writer, &task->block);
+  if (status != FILTER_WAITABLE_STATUS_BLOCKED) {
+    return finish_delayed(task, status);
+  }
+  task->set = filter_waitable_set_new();
+  filter_waitable_join(task->writer, task->set);
+  set_task(task);
+  return FILTER_CALLBACK_CODE_WAIT(task->set);
+}
+
+filter_callback_code_t exports_test_typed_analysis_delayed_callback(filter_event_t *event) {
+  struct delayed_task *task = (struct delayed_task *) get_task();
+  set_task(NULL);
+  filter_waitable_join(task->writer, 0);
+  // the call has already returned, so it can't be cancelled
+  return finish_delayed(task, event->code);
 }
 
 struct exports_test_typed_analysis_accumulator_t {

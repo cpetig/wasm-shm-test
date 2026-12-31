@@ -154,6 +154,55 @@ static void tables() {
 }
 
 /// calls which have to wait in the callee, while it uses the memory
+static Block<flat::String> text(std::string_view text) {
+  return ok(Buffer(64).Fill<flat::String>([&](flat::Writer &w, auto &s) { return w.Set(s, text); }));
+}
+
+static wit::Task<void> write_parts(wit::StreamWriter<MemoryBlock> words,
+                                   wit::FutureWriter<MemoryBlock> last) {
+  for (auto word : {"a stream", "and a future"}) {
+    std::vector<MemoryBlock> blocks;
+    blocks.push_back(text(word).into_memory_block());
+    co_await words.write(std::move(blocks));
+  }
+  { auto done = std::move(words); } // the end of the stream
+  CHECK(co_await last.write(text("in a tuple").into_memory_block()));
+}
+
+// streams and futures inside of other types, each of their elements is a block
+static wit::Task<void> nested() {
+  using Parts = std::tuple<Stream<flat::String>, std::optional<Future<flat::String>>>;
+  Buffer buffer(64);
+  {
+    auto [words, reader] = wit::stream_new<MemoryBlock>();
+    auto [last, last_reader] = wit::future_new<MemoryBlock>();
+    auto call = Gather(Parts(std::move(reader), std::move(last_reader)), buffer);
+    co_await write_parts(std::move(words), std::move(last));
+    auto result = ok(co_await call);
+    auto all = ok(result.Read());
+    std::printf("ok: %.*s\n", static_cast<int>(all->size()), all->view().data());
+  }
+
+  // without the optional future
+  {
+    auto [words, reader] = wit::stream_new<MemoryBlock>();
+    { auto done = std::move(words); }
+    auto result = ok(co_await Gather(Parts(std::move(reader), std::nullopt), buffer));
+    CHECK(ok(result.Read())->empty());
+  }
+
+  // the callee writes the value after it returned
+  {
+    auto [count, later] = co_await Delayed(text("later"));
+    auto block = co_await later.Get();
+    auto value = ok(block.Read());
+    std::printf("ok: %u bytes %.*s\n", static_cast<unsigned>(count),
+                static_cast<int>(value->size()), value->view().data());
+  }
+  // not interested
+  co_await Delayed(text("ignored"));
+}
+
 static wit::Task<void> waiting() {
   Buffer storage(64), buffer(1024);
   {
@@ -296,6 +345,7 @@ int main() {
   other_functions();
 
   waiting().get();
+  nested().get();
 
   // methods, and passing a result on as an argument without touching it
   Buffer total(200000);

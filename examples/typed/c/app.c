@@ -108,7 +108,7 @@ static SAMPLES(block_t) publish_samples(buffer_t buffer, const float *data, size
 }
 
 // Wait for an event of a subtask, or of the end of a future
-static uint32_t wait_for(uint32_t waitable) {
+static uint32_t wait_for(uintptr_t waitable) {
   app_waitable_set_t set = app_waitable_set_new();
   app_event_t event;
   app_waitable_join(waitable, set);
@@ -359,6 +359,100 @@ static void waiting(void) {
   test_shm_exchange_memory_block_drop_own(storage);
 }
 
+#define STREAM(name) test_typed_analysis_stream_own_memory_block_##name
+#define FUTURE(name) test_typed_analysis_future_own_memory_block_##name
+
+static app_flat_string_block_t new_text(const char *text) {
+  buffer_t buffer = new_buffer(64);
+  app_shm_writer_t w;
+  app_flat_string_t *string;
+  app_flat_string_block_t result;
+  OK(app_flat_string_create(&w, lend(buffer), &string));
+  app_flat_string_set(&w, string, text, strlen(text));
+  OK(app_flat_string_publish(&w, &result));
+  test_shm_exchange_memory_block_drop_own(buffer);
+  return result;
+}
+
+// Prints the text after `prefix`, and drops the block
+static void print_text(const char *prefix, app_flat_string_block_t block) {
+  app_shm_reader_t reader;
+  const app_flat_string_t *string;
+  OK(app_flat_string_read(app_flat_string_borrow(block), &reader, &string));
+  printf("%s%.*s\n", prefix, (int) string->len, app_flat_string_data(string));
+  app_shm_close(&reader);
+  app_flat_string_drop(block);
+}
+
+// Wait until the callee got the block
+static void sent(uintptr_t writer, app_waitable_status_t status) {
+  if (status == APP_WAITABLE_STATUS_BLOCKED) {
+    status = wait_for(writer);
+  }
+  // `dropped` is possible together with a transferred element
+  CHECK(APP_WAITABLE_COUNT(status) == 1 || APP_WAITABLE_STATE(status) == APP_WAITABLE_COMPLETED);
+}
+
+// streams and futures inside of other types, each of their elements is a block
+static void nested(void) {
+  static const char *const words[] = { "a stream", "and a future" };
+  buffer_t buffer = new_buffer(64);
+  test_typed_analysis_returned_t returned;
+  app_flat_string_block_t text;
+  test_typed_analysis_tuple2_stream_own_memory_block_option_future_own_memory_block_t parts;
+  STREAM(writer_t) writer;
+  FUTURE(writer_t) last;
+  parts.f0 = STREAM(new)(&writer);
+  parts.f1.is_some = true;
+  parts.f1.val = FUTURE(new)(&last);
+  app_subtask_status_t status = test_typed_analysis_gather(parts, lend(buffer), &returned);
+  for (int i = 0; i < 2; ++i) {
+    test_typed_analysis_own_memory_block_t block = app_flat_string_into_memory_block(new_text(words[i]));
+    sent(writer, STREAM(write)(writer, &block, 1));
+  }
+  STREAM(drop_writable)(writer);
+  test_typed_analysis_own_memory_block_t block = app_flat_string_into_memory_block(new_text("in a tuple"));
+  sent(last, FUTURE(write)(last, &block));
+  FUTURE(drop_writable)(last);
+  wait_for_result(status);
+  OK(app_flat_string_receive(lend(buffer), &returned, &text, NULL));
+  print_text("ok: ", text);
+
+  // without the optional future
+  parts.f0 = STREAM(new)(&writer);
+  parts.f1.is_some = false;
+  STREAM(drop_writable)(writer);
+  wait_for_result(test_typed_analysis_gather(parts, lend(buffer), &returned));
+  OK(app_flat_string_receive(lend(buffer), &returned, &text, NULL));
+  app_shm_reader_t reader;
+  const app_flat_string_t *string;
+  OK(app_flat_string_read(app_flat_string_borrow(text), &reader, &string));
+  CHECK(string->len == 0);
+  app_shm_close(&reader);
+  app_flat_string_drop(text);
+
+  // the callee writes the value after it returned
+  test_typed_analysis_tuple2_u32_future_own_memory_block_t later;
+  text = new_text("later");
+  wait_for_result(test_typed_analysis_delayed(app_flat_string_borrow(text), &later));
+  app_flat_string_drop(text);
+  app_waitable_status_t read = FUTURE(read)(later.f1, &block);
+  if (read == APP_WAITABLE_STATUS_BLOCKED) {
+    read = wait_for(later.f1);
+  }
+  CHECK(APP_WAITABLE_STATE(read) == APP_WAITABLE_COMPLETED);
+  FUTURE(drop_readable)(later.f1);
+  char prefix[32];
+  snprintf(prefix, sizeof(prefix), "ok: %u bytes ", (unsigned) later.f0);
+  print_text(prefix, app_flat_string_from_memory_block(block));
+  // not interested
+  text = new_text("ignored");
+  wait_for_result(test_typed_analysis_delayed(app_flat_string_borrow(text), &later));
+  app_flat_string_drop(text);
+  FUTURE(drop_readable)(later.f1);
+  test_shm_exchange_memory_block_drop_own(buffer);
+}
+
 int main(void) {
   static const float low[] = { 1, 2, 3 }, high[] = { 10, 20 }, higher[] = { 30 };
   app_shm_writer_t w;
@@ -474,6 +568,7 @@ int main(void) {
   other_functions();
 
   waiting();
+  nested();
 
   // methods, and passing a result on as an argument without touching it
   accumulator_t accumulator = start(NULL, 0);

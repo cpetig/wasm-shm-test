@@ -15,7 +15,7 @@ use crate::{Address, AttachOptions, Error, MemoryArea, MemoryBlock, Publisher, R
 use flat::{Checker, Creator, Flat, View};
 use std::cell::OnceCell;
 use std::marker::PhantomData;
-use wit_bindgen::StreamReader;
+use wit_bindgen::{FutureReader, StreamReader};
 
 /// What can go wrong when passing data in shared memory
 #[derive(Debug)]
@@ -479,6 +479,40 @@ impl<T: Copy> Stream<T> {
 impl<T: Copy> std::fmt::Debug for Stream<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Stream").finish_non_exhaustive()
+    }
+}
+
+/// A `future<T>` in shared memory: the value is a [`Block`]
+pub struct Future<T: Copy> {
+    reader: FutureReader<MemoryBlock>,
+    phantom: PhantomData<fn() -> T>,
+}
+
+impl<T: Copy> Future<T> {
+    /// Used by generated code, the contents are checked by [`Block::read`].
+    ///
+    /// To send a value create a future of a [`MemoryBlock`] with the generated `wit_future::new`,
+    /// and write [`Block::into_memory_block`].
+    pub fn new(reader: FutureReader<MemoryBlock>) -> Self {
+        Self {
+            reader,
+            phantom: PhantomData,
+        }
+    }
+
+    /// Wait for the value
+    pub async fn get(self) -> Block<T> {
+        Block::from_memory_block(self.reader.await)
+    }
+
+    pub fn into_inner(self) -> FutureReader<MemoryBlock> {
+        self.reader
+    }
+}
+
+impl<T: Copy> std::fmt::Debug for Future<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Future").finish_non_exhaustive()
     }
 }
 

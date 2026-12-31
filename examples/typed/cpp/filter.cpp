@@ -109,6 +109,37 @@ std::expected<Reply<FlatSums>, CallError> Sums(Input<FlatTables> argument, Outpu
   });
 }
 
+wit::Task<std::expected<Reply<flat::String>, CallError>>
+Gather(std::tuple<Stream<flat::String>, std::optional<Future<flat::String>>> parts,
+       Output<flat::String> result) {
+  auto &[words, last] = parts;
+  std::string all;
+  auto append = [&](const Block<flat::String> &block) {
+    auto word = block.Read();
+    if (!word.has_value())
+      std::abort(); // the caller sent invalid data
+    all.append(all.empty() ? "" : " ").append((*word)->view());
+  };
+  while (auto word = co_await words.Next())
+    append(*word);
+  if (last.has_value())
+    append(co_await last->Get());
+  co_return result.Fill([&](flat::Writer &w, flat::String &text) { return w.Set(text, all); });
+}
+
+static wit::Task<void> send(wit::FutureWriter<MemoryBlock> writer, MemoryBlock block) {
+  // false if the caller isn't interested
+  co_await writer.write(std::move(block));
+}
+
+wit::Task<std::tuple<uint32_t, Future<flat::String>>> Delayed(Input<flat::String> text) {
+  const auto count = static_cast<uint32_t>(view(text)->view().size());
+  auto [writer, reader] = wit::future_new<MemoryBlock>();
+  // stays leased after the end of this call
+  wit::spawn(send(std::move(writer), text.ToBlock().into_memory_block()));
+  co_return std::tuple<uint32_t, Future<flat::String>>(count, std::move(reader));
+}
+
 void Pause(bool active) {
   if (active)
     wit::backpressure_inc();

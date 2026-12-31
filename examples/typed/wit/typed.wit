@@ -49,6 +49,13 @@ interface analysis {
     /// The sums of both rows of each table, by the name of the table
     sums: func(tables: tables) -> map<string, tuple<list<f32, 2>, string>>;
 
+    /// Streams and futures can be a part of `tuple`, `option` and `result`: all words of the stream
+    /// followed by the last one
+    gather: async func(parts: tuple<stream<string>, option<future<string>>>) -> string;
+
+    /// The number of bytes, and later the text itself (without copying it)
+    delayed: async func(text: string) -> tuple<u32, future<string>>;
+
     /// Delay the start of async functions, their arguments are borrowed meanwhile
     pause: func(active: bool);
 

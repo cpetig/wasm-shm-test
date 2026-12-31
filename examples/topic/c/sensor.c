@@ -69,14 +69,8 @@ typedef struct {
   uint32_t count, done;
 } task_t;
 
-#ifdef __wasm_libcall_thread_context__
-static _Thread_local task_t *current_task = NULL;
-static void set_task(task_t *task) { current_task = task; }
-static task_t *get_task(void) { return current_task; }
-#else
 static void set_task(task_t *task) { producer_c_context_set_0(task); }
 static task_t *get_task(void) { return (task_t *) producer_c_context_get_0(); }
-#endif
 
 static task_t *new_task(void) {
   task_t *task = (task_t *) calloc(1, sizeof(*task));
@@ -137,7 +131,7 @@ static void write_samples(task_t *task) {
   CHECK(SAMPLES(publish)(&writer, &block) == PRODUCER_C_SHM_OK);
   // the block keeps the memory
   test_shm_exchange_memory_block_drop_own(task->block);
-  task->block.__handle = block.__handle;
+  task->block = SAMPLES(into_memory_block)(block);
 }
 
 // Start the call of the current step
