@@ -108,7 +108,8 @@ attachment, nor a lease, nor a partition left.
 Partitions can't overlap, and a lease keeps its partition alive. So
 `create-partition` fails with `overlap` until the publisher and all subscribers
 dropped their handles, and the pool needs no bookkeeping of its own. If all
-blocks are in use `allocate` waits for `released` of any of them. `publish`
+blocks are in use `allocate` removes the oldest unread messages from the
+[queues](#topics-streams-of-leases), then it waits for `released` of any block. `publish`
 sends a lease, also of blocks which don't belong to the pool.
 
 ## Protected leases
@@ -188,7 +189,8 @@ panics. This matters only if the owner waits for a buffer while it is lent to a 
 
 With both options the pool can be planned: the sum of the limits of all subscribers, plus the buffers the
 publisher needs for itself, and it never waits longer than that. One buffer more for each message which should survive
-until the subscriber attaches it.
+until the subscriber attaches it. Messages nobody has read yet are no problem even without these options, see
+[queues](#topics-streams-of-leases).
 
 [`examples/limit`](examples/limit/src/main.rs) has a pool of three buffers, and a subscriber which first keeps messages attached and then
 collects them without attaching (`make run-limit`). Without either of the options the fourth `allocate`
@@ -458,8 +460,8 @@ uses three parts:
 flowchart LR
     P[producer] -- "allocate, publish" --> B[pub-sub component:<br/>pool of blocks]
     B -- "stream of leases" --> P
-    P -- "samples() -> stream" --> S1[subscriber 1]
-    P -- "samples() -> stream" --> S2[subscriber 2]
+    P -- "samples(queue) -> stream" --> S1[subscriber 1]
+    P -- "samples(queue) -> stream" --> S2[subscriber 2]
 ```
 
 - **The type** is only known at the edges, from the WIT. The producer writes a `sample` list and the host checks it. The subscriber
@@ -468,6 +470,18 @@ flowchart LR
   the subscribers: they just get the readable end of a stream.
 - **Elements** are leases, so the data is written once, no matter how many subscribers there are. The size of the pool limits how many
   messages all subscribers can keep.
+
+**Queues.** Each subscriber has its own queue in the pub-sub component, and chooses its size when it subscribes:
+
+- `publish` adds the message to all queues and returns. A task per queue offers one message after the other to the stream, so
+  the messages in the queue are still delivered if the publisher is dropped, and then the stream ends.
+- If the queue is full the oldest message is lost, even if it is already offered to the stream: the write is cancelled. So a
+  size of 1 means that a slow subscriber gets the latest message, not the one which was next when it stopped reading.
+- A queue contains leases, so it doesn't copy anything, but it occupies buffers of the pool. If no buffer is free `allocate` removes the
+  oldest message from all queues, until there is one. So a large queue can't block the publisher, but it can displace
+  messages in the queues of others. For a guarantee the pool needs enough buffers for all queues.
+- Once a subscriber has read a message it owns the lease, and the publisher has to wait for it. This is limited by
+  [the host](#limiting-slow-subscribers).
 
 ## Ownership transfer in detail
 

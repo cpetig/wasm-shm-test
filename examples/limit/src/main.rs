@@ -6,9 +6,7 @@
 //! when the publisher needs a buffer (`--withdraw-leases`).
 use futures::future::{select, Either};
 use wasm_shm::flat::{self, Assign};
-use wasm_shm::{
-    Address, AttachOptions, Block, Buffer, Error, MemoryArea, MemoryBlock, Publisher,
-};
+use wasm_shm::{Address, AttachOptions, Block, Buffer, Error, MemoryArea, MemoryBlock, Publisher};
 
 const LIMIT: usize = 2;
 const SIZE: u32 = 256;
@@ -53,7 +51,8 @@ async fn send(
         panic!("message {i}: the subscriber used up the pool")
     };
     let (message, ()) = futures::join!(stream.next(), async {
-        publisher.publish(write(buffer, &format!("message {i}"))).unwrap()
+        let message = write(buffer, &format!("message {i}"));
+        publisher.publish(message).await.unwrap()
     });
     message.unwrap()
 }
@@ -73,7 +72,7 @@ fn is_withdrawn(message: &MemoryBlock) -> bool {
 async fn withdraw() {
     // --- one message is lost for each new one, always the oldest
     let publisher = Publisher::new(3, SIZE);
-    let mut stream = publisher.get_stream();
+    let mut stream = publisher.get_stream(1);
     let mut kept = Vec::new();
     for i in 0..MESSAGES {
         kept.push(send(&publisher, &mut stream, i).await);
@@ -94,7 +93,9 @@ async fn withdraw() {
     let derived = [
         second.clone(),
         second.lease().unwrap(),
-        second.create_partition(0, 8, AttachOptions::empty()).unwrap(),
+        second
+            .create_partition(0, 8, AttachOptions::empty())
+            .unwrap(),
     ];
     // not published yet, this buffer belongs to the publisher
     let own = allocate(&publisher).await.unwrap();
@@ -132,7 +133,7 @@ async fn run() {
 
     // --- a slow subscriber can't use up the pool
     let publisher = Publisher::new(LIMIT as u32 + 1, SIZE);
-    let mut stream = publisher.get_stream();
+    let mut stream = publisher.get_stream(1);
     let mut attached = Vec::new();
     for i in 0..MESSAGES {
         let message = send(&publisher, &mut stream, i).await;

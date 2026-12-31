@@ -120,7 +120,7 @@ The examples build on each other:
 | 4b | [`examples/boundary`](examples/boundary/src/main.rs) | a faulty producer can't change data it has published, if the host protects leases (`make run-boundary`) |
 | 5 | [`examples/typed`](examples/typed) | ordinary WIT with lists, strings and records, passed in shared memory by [generated code](#generating-code-the-shared_memory-option) in Rust, C++ and C |
 | 5b | [`examples/topic`](examples/topic) | publish and subscribe [with types defined in WIT](#publish-and-subscribe-streamt): a producer in Rust, subscribers in Rust, C++ and C (`make run-topic`) |
-| 6 | [`examples/pool`](examples/pool/src/main.rs) | a publisher recycling its buffers: leases, waiting for subscribers, forwarding existing data |
+| 6 | [`examples/pool`](examples/pool/src/main.rs) | a publisher recycling its buffers: leases, waiting for subscribers, forwarding existing data, queues for slow subscribers |
 | 6b | [`examples/limit`](examples/limit/src/main.rs) | a slow subscriber can't use up the pool, if the host limits its attachments and withdraws unused leases (`make run-limit`) |
 | 7 | [`examples/bench`](examples/bench) | attaching, reading and the copying ABI compared (`make bench`) |
 
@@ -234,8 +234,8 @@ A topic is a function returning a stream, so both sides know its type from the W
 
 ```wit
 interface sensor {
-    /// each call subscribes to the same data
-    samples: func() -> stream<list<sample>>;
+    /// each call subscribes to the same data, `queue` is the number of unread elements to keep
+    samples: func(queue: u32) -> stream<list<sample>>;
 }
 ```
 
@@ -245,13 +245,13 @@ Rust the producer needs a `Topic`, which contains the pool of buffers:
 ```rust
 let topic = Topic::<List<Sample>>::new(4, 1024); // buffers, size
 // implementation of `samples`
-fn samples() -> Stream<List<Sample>> { topic().subscribe() }
+fn samples(queue: u32) -> Stream<List<Sample>> { topic().subscribe(queue) }
 // waits for a free buffer, writes in place and sends it to all subscribers
 topic.publish(|mut w| { /* ... */ w.finish() }).await?;
 ```
 
 ```rust
-let mut stream = samples();
+let mut stream = samples(1); // only the latest
 while let Some(block) = stream.next().await {
     block.read(|samples| /* read in place */)?;
 } // dropping the block gives the buffer back to the producer
@@ -260,8 +260,10 @@ while let Some(block) = stream.next().await {
 - C++ has the same `Stream<T>`, with `co_await stream.Next()`. In C read from the stream of blocks as usual, and convert each with
   `T_from_memory_block`. There is no `Topic` for them yet, use the interface `test:shm/pub-sub` directly.
 - A stream can be an argument as well. `topic.forward(block)` publishes data of somebody else without copying it.
-- `Topic` uses the [`pub-sub`](pub-sub) component, so this has to be part of the composition. A subscriber which isn't waiting for the next element
-  misses it.
+- Each subscription has a queue for unread elements. If it is full the oldest one is lost for each new one, so with a size of 1 a slow
+  subscriber always gets the latest. The publisher never waits for somebody to read
+  ([details](DESIGN.md#topics-streams-of-leases)). The size doesn't have to be an argument, the producer can choose it as well.
+- `Topic` uses the [`pub-sub`](pub-sub) component, so this has to be part of the composition.
 - The component model only sees `stream<memory-block>`. So composing doesn't notice if the types differ, but reading does:
   the contents are checked against the type of the reader.
 - State shared by several calls of a component needs a `static`: with `wasm32-wasip3` each task has its own `thread_local!`.
@@ -403,8 +405,8 @@ This is a proof of concept. **Don't use the runtime in production.**
   be dedicated to attachments.
 - `create-local` is only implemented in the native build.
 - `examples/bench` is only built for wasm so far.
-- `publish` doesn't wait for slow subscribers: a write that can't complete
-  immediately is dropped. Blocking attachments are a planned extension.
+- `publish` doesn't wait for slow subscribers, they lose the oldest messages. There is no
+  option to wait for them instead. Blocking attachments are a planned extension.
 - The checked-in bindings under `pub-sub/rust-client/src` and
   `pub-sub/wasi-clocks/src` only ease debugging; `generate!` works equally
   well. Regenerate them with the `generate.sh` scripts.

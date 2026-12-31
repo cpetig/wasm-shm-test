@@ -77,7 +77,7 @@ int main(void) {
   subscriber_t subscribers[2] = { { .show = true }, { .show = false } };
   consumer_waitable_set_t set = consumer_waitable_set_new();
   for (int i = 0; i < 2; ++i) {
-    subscribers[i].stream = test_topic_sensor_samples();
+    subscribers[i].stream = test_topic_sensor_samples(1);
     start_reading(&subscribers[i]);
     consumer_waitable_join(subscribers[i].stream, set);
   }

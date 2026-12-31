@@ -18,8 +18,8 @@ fn read_value(buf: wasm_shm::MemoryBlock) -> u32 {
 async fn run_subscribers() {
     println!("Publisher example");
     let publisher = publisher::start();
-    let mut stream = publisher.get_stream();
-    let mut stream2 = publisher.get_stream();
+    let mut stream = publisher.get_stream(1);
+    let mut stream2 = publisher.get_stream(1);
     drop(publisher);
     let future1 = async move {
         while let Some(buf) = stream.next().await {

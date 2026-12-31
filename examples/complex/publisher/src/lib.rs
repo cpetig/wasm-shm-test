@@ -68,7 +68,7 @@ impl exports::test::complex::sender::Guest for MyWorld {
                 wait_for(1_000_000_000).await;
                 let mut buffer = publisher.allocate().await;
                 if write_to_buffer(i, &mut buffer).is_ok() {
-                    publisher.publish(buffer).expect("detached");
+                    publisher.publish(buffer).await.expect("detached");
                 }
             }
         });

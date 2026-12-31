@@ -492,8 +492,9 @@ pub struct Topic<T: Copy> {
 }
 
 impl<T: Flat> Topic<T> {
-    /// A pool of buffers with this size in bytes. One more than the number of messages all
-    /// subscribers together keep, otherwise [`Topic::publish`] waits for them.
+    /// A pool of buffers with this size in bytes. It has to be larger than the number of messages
+    /// which all subscribers together have received and still keep, otherwise [`Topic::publish`]
+    /// waits for them. The rest is available for unread messages.
     pub fn new(buffers: u32, size: u32) -> Self {
         Self {
             publisher: Publisher::new(buffers, size),
@@ -501,24 +502,26 @@ impl<T: Flat> Topic<T> {
         }
     }
 
-    /// Only gets what is published from now on
-    pub fn subscribe(&self) -> Stream<T> {
-        Stream::new(self.publisher.get_stream())
+    /// Only gets what is published from now on. Up to `queue` unread messages are kept for a slow
+    /// subscriber, then the oldest one is lost for each new one. So 1 means: only the latest.
+    /// More than `buffers - 1` isn't possible, see [`Topic::new`].
+    pub fn subscribe(&self, queue: u32) -> Stream<T> {
+        Stream::new(self.publisher.get_stream(queue))
     }
 
     /// Wait for a free buffer, write a value in place and send it to all subscribers.
-    /// A subscriber which isn't waiting for it misses this value.
+    /// This doesn't wait for subscribers to read, see [`Topic::subscribe`].
     pub async fn publish<F>(&self, f: F) -> Result<(), CallError>
     where
         F: for<'a> FnOnce(Creator<'a, T>) -> Result<View<'a, T>, flat::Error>,
     {
         let block = self.publisher.allocate().await;
         write(&block, f)?;
-        Ok(self.publisher.publish(block)?)
+        Ok(self.publisher.publish(block).await?)
     }
 
     /// Send existing data, for example from a different topic, without copying it
-    pub fn forward(&self, block: Block<T>) -> Result<(), CallError> {
-        Ok(self.publisher.publish(block.block)?)
+    pub async fn forward(&self, block: Block<T>) -> Result<(), CallError> {
+        Ok(self.publisher.publish(block.block).await?)
     }
 }

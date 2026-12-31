@@ -186,8 +186,11 @@ interface pub-sub {
     use exchange.{memory-block, bytes, error};
     // a factory for streams
     resource subscriber {
-        /// subscribers receive memory handles
-        get-stream: func() -> stream<memory-block>;
+        /// Subscribers receive memory handles, everything published from now on.
+        /// Up to `queue` unread messages are kept for a slow subscriber, then
+        /// the oldest one is lost for each new one. So 1 (or 0) means: only the latest.
+        /// All queues together can't keep more messages than there are buffers.
+        get-stream: func(queue: u32) -> stream<memory-block>;
         /// clone
         clone: static func(original: borrow<subscriber>) -> subscriber;
     }
@@ -198,15 +201,18 @@ interface pub-sub {
         //clone: static func(original: borrow<publisher>) -> publisher;
         subscribers: func() -> subscriber;
         /// subscription short-cut
-        get-stream: func() -> stream<memory-block>;
-        /// Get a buffer to write to. This waits while all buffers are in use,
+        get-stream: func(queue: u32) -> stream<memory-block>;
+        /// Get a buffer to write to. If there is none the oldest unread messages are
+        /// removed from the queues. This waits while all buffers are in use,
         /// that is until all subscribers dropped their handles to one of them
         /// (or a publisher drops its buffer without publishing it).
         allocate: async func() -> memory-block;
         /// Send a lease of the valid bytes to all subscribers. This doesn't have to
         /// be a buffer from `allocate`: existing data is forwarded without a copy.
+        /// This never waits for a subscriber. All queued messages get delivered, even if the
+        /// publisher is dropped before.
         /// Fails like `lease`, e.g. if the buffer is still attached (`busy`).
-        publish: func(value: memory-block) -> result<_, error>;
+        publish: async func(value: memory-block) -> result<_, error>;
     }
 }
 

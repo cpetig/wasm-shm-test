@@ -47,8 +47,8 @@ static wit::Task<std::vector<std::string>> collect(Stream<Message> stream) {
 
 static wit::Task<void> example() {
   // each call subscribes
-  auto first = collect(Samples());
-  auto second = collect(Samples());
+  auto first = collect(Samples(1));
+  auto second = collect(Samples(1));
   co_await Run(3);
   auto a = co_await first;
   auto b = co_await second;

@@ -56,7 +56,7 @@ fn ensure_storage() {
 impl exports::test::complex::receiver::Guest for MyWorld {
     async fn start(src: wasm_shm::Subscriber, block: bool) {
         ensure_storage();
-        let mut stream = src.get_stream();
+        let mut stream = src.get_stream(1);
         drop(src); // this closes the publisher when the writer drops
         let future = async move {
             loop {

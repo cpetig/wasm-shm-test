@@ -10,7 +10,9 @@ interface sensor {
     }
 
     /// Each call subscribes to the same data. Subscribers share the memory of each element.
-    samples: func() -> stream<list<sample>>;
+    /// The publisher never waits for a slow one: `queue` is the number of unread elements to keep, then
+    /// the oldest one is lost for each new one. With 1 there is only the latest.
+    samples: func(queue: u32) -> stream<list<sample>>;
 
     /// A stream as an argument: publish these elements as well, without copying them.
     /// Returns their number after the end of the stream, invalid ones are ignored.

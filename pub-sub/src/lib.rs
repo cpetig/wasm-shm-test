@@ -73,9 +73,133 @@ struct MyMemory {
     partitions: Mutex<Vec<(u32, u32)>>,
 }
 
+/// Offering one message to a subscriber, the result is false if there is no reader any more
+#[cfg(not(feature = "symmetric"))]
+type Sending = Pin<Box<dyn Future<Output = bool>>>;
+/// natively a task can move to another thread
+#[cfg(feature = "symmetric")]
+type Sending = Pin<Box<dyn Future<Output = bool> + Send>>;
+
+/// The queue of one subscriber. A task sends the messages while there are any, it keeps
+/// the queue alive after the publisher is gone.
+struct Queue(Mutex<QueueState>);
+
+struct QueueState {
+    /// The oldest message with its number. Borrows `writer`, so it has to be dropped first
+    /// (fields are dropped in this order).
+    sending: Option<(u64, Sending)>,
+    /// `None` if the subscriber is gone. Boxed, because `sending` contains its address.
+    writer: Option<Box<StreamWriter<MemoryBlock>>>,
+    waiting: VecDeque<(u64, MemoryBlock)>,
+    limit: usize,
+    /// is there a task?
+    active: bool,
+    /// the task waits for the subscriber to read
+    waker: Option<Waker>,
+}
+
+impl Queue {
+    fn new(writer: StreamWriter<MemoryBlock>, limit: u32) -> Arc<Self> {
+        Arc::new(Queue(Mutex::new(QueueState {
+            sending: None,
+            writer: Some(Box::new(writer)),
+            waiting: VecDeque::new(),
+            limit: limit.max(1) as usize,
+            active: false,
+            waker: None,
+        })))
+    }
+
+    /// false if the subscriber is gone
+    fn push(self: &Arc<Self>, number: u64, message: MemoryBlock) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if state.writer.is_none() {
+            return false;
+        }
+        state.waiting.push_back((number, message));
+        let is_full = state.waiting.len() + state.sending.is_some() as usize > state.limit;
+        let start = !std::mem::replace(&mut state.active, true);
+        drop(state);
+        if is_full {
+            self.remove_oldest();
+        }
+        if start {
+            let queue = Clone::clone(self);
+            wit_bindgen::spawn(std::future::poll_fn(move |cx| queue.poll_send(cx)));
+        }
+        true
+    }
+
+    /// number of the oldest message nobody has read
+    fn oldest(&self) -> Option<u64> {
+        let state = self.0.lock().unwrap();
+        let sending = state.sending.as_ref().map(|s| s.0);
+        sending.or(state.waiting.front().map(|w| w.0))
+    }
+
+    fn remove_oldest(&self) {
+        let mut state = self.0.lock().unwrap();
+        // This cancels it. If the subscriber has already read the message nothing gets lost.
+        let sending = state.sending.take();
+        let waiting = match sending {
+            Some(_) => None,
+            None => state.waiting.pop_front(),
+        };
+        let waker = state.waker.take();
+        // dropping can call others
+        drop(state);
+        drop((sending, waiting));
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// Send everything in the queue, one by one
+    fn poll_send(&self, cx: &mut Context<'_>) -> Poll<()> {
+        loop {
+            let mut state = self.0.lock().unwrap();
+            let next = state.sending.take().or_else(|| {
+                let (number, message) = state.waiting.pop_front()?;
+                let writer: *mut StreamWriter<MemoryBlock> = &mut **state.writer.as_mut()?;
+                // Safety: the box isn't touched before `sending` is gone, see `QueueState`
+                let writer = unsafe { &mut *writer };
+                let send = async move { writer.write_one(message).await.is_none() };
+                Some((number, Box::pin(send) as Sending))
+            });
+            let Some((number, mut sending)) = next else {
+                state.active = false;
+                return Poll::Ready(());
+            };
+            // the subscriber could react immediately
+            drop(state);
+            let result = sending.as_mut().poll(cx);
+            let mut state = self.0.lock().unwrap();
+            match result {
+                Poll::Pending => {
+                    state.sending = Some((number, sending));
+                    state.waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                Poll::Ready(true) => {}
+                Poll::Ready(false) => {
+                    drop(sending);
+                    let writer = state.writer.take();
+                    let waiting = std::mem::take(&mut state.waiting);
+                    state.active = false;
+                    drop(state);
+                    drop((writer, waiting));
+                    return Poll::Ready(());
+                }
+            }
+        }
+    }
+}
+
 struct MyPublisher {
     element_size: u32,
-    subscribers: Mutex<Vec<StreamWriter<MemoryBlock>>>,
+    subscribers: Mutex<Vec<Arc<Queue>>>,
+    /// number of messages published so far
+    published: AtomicU64,
     // Publishers get a partition of one of these blocks, never the block itself. As partitions
     // can't overlap, `create-partition` fails as long as any handle to it exists, including
     // the leases sent to subscribers.
@@ -90,20 +214,24 @@ struct Dummy;
 export!(SharedImpl);
 
 use std::{
-    future::IntoFuture,
+    collections::VecDeque,
+    future::Future,
+    pin::Pin,
     sync::{
+        atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
+    task::{Context, Poll, Waker},
 };
 
 #[cfg(feature = "symmetric")]
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32};
 #[cfg(feature = "symmetric")]
 use wit_bindgen::rt::EventGenerator;
 
-use exchange::{AttachOptions, Error, MemoryBlock};
 #[cfg(feature = "symmetric")]
 use exchange::{Address, BlockLayout, Bytes, GuestMemoryBlock as _, MemoryArea};
+use exchange::{AttachOptions, Error, MemoryBlock};
 #[cfg(feature = "symmetric")]
 use exports::test::shm::exchange;
 use exports::test::shm::pub_sub;
@@ -167,7 +295,10 @@ impl MyMemory {
         let start = self.address as usize;
         let end = start + size as usize;
         let mut locks = self.locks.ranges.lock().unwrap();
-        if locks.iter().any(|l| l.start < end && start < l.end && (write || l.write)) {
+        if locks
+            .iter()
+            .any(|l| l.start < end && start < l.end && (write || l.write))
+        {
             return false;
         }
         if write {
@@ -199,7 +330,9 @@ impl Drop for MyMemory {
     fn drop(&mut self) {
         match &self.kind {
             // Partitions and leases hold a reference to this block, so nobody uses it any more.
-            Kind::Root => unsafe { std::alloc::dealloc(self.address, storage_layout(self.capacity)) },
+            Kind::Root => unsafe {
+                std::alloc::dealloc(self.address, storage_layout(self.capacity))
+            },
             Kind::Local => {}
             // last handle of a partition is gone: its range is free again
             Kind::Partition(parent, start) => {
@@ -264,7 +397,9 @@ impl exchange::GuestMemoryBlock for Arc<MyMemory> {
         }
     }
     fn detach(&self, consumed: Bytes) {
-        let write = self.unlock(Arc::as_ptr(self)).expect("detach without attach");
+        let write = self
+            .unlock(Arc::as_ptr(self))
+            .expect("detach without attach");
         if write {
             self.written.store(consumed, Ordering::Release);
         } else {
@@ -293,7 +428,11 @@ impl exchange::GuestMemoryBlock for Arc<MyMemory> {
         let valid = parsed.check(contents);
         if valid {
             let start = self.address as usize;
-            self.locks.checked.lock().unwrap().push((start, size, schema));
+            self.locks
+                .checked
+                .lock()
+                .unwrap()
+                .push((start, size, schema));
         }
         self.detach(if valid { size } else { 0 });
         valid.then_some(()).ok_or(Error::Invalid)
@@ -357,7 +496,9 @@ impl exchange::GuestMemoryBlock for Arc<MyMemory> {
         // the part of the contents in this range
         let valid = self.written.load(Ordering::Relaxed).saturating_sub(start);
         partition.written.store(valid.min(size), Ordering::Relaxed);
-        partition.shared.store(self.shared.load(Ordering::Relaxed), Ordering::Relaxed);
+        partition
+            .shared
+            .store(self.shared.load(Ordering::Relaxed), Ordering::Relaxed);
         Ok(MemoryBlock::new(partition))
     }
     async fn released(&self) {
@@ -432,11 +573,29 @@ impl exchange::GuestMemoryBlock for Arc<MyMemory> {
     }
 }
 
+impl MyPublisher {
+    fn subscribe(&self, queue: u32) -> wit_bindgen::StreamReader<MemoryBlock> {
+        let (writer, reader) = wit_stream::new::<MemoryBlock>();
+        (self.subscribers.lock().unwrap()).push(Queue::new(writer, queue));
+        reader
+    }
+
+    /// Remove the oldest unread message from all queues, false if there is none
+    fn remove_oldest(&self) -> bool {
+        let queues = self.subscribers.lock().unwrap().clone();
+        let Some(oldest) = queues.iter().filter_map(|q| q.oldest()).min() else {
+            return false;
+        };
+        for queue in queues.iter().filter(|q| q.oldest() == Some(oldest)) {
+            queue.remove_oldest();
+        }
+        true
+    }
+}
+
 impl pub_sub::GuestSubscriber for Arc<MyPublisher> {
-    fn get_stream(&self) -> wit_bindgen::StreamReader<MemoryBlock> {
-        let s = wit_stream::new::<MemoryBlock>();
-        self.subscribers.lock().unwrap().push(s.0);
-        s.1
+    fn get_stream(&self, queue: u32) -> wit_bindgen::StreamReader<MemoryBlock> {
+        self.subscribe(queue)
     }
 
     fn clone(original: pub_sub::SubscriberBorrow<'_>) -> pub_sub::Subscriber {
@@ -475,6 +634,7 @@ impl pub_sub::GuestPublisher for Arc<MyPublisher> {
         Arc::new(MyPublisher {
             element_size,
             subscribers: Mutex::new(Vec::new()),
+            published: AtomicU64::new(0),
             pool: (0..elements).map(|_| mem_new(element_size)).collect(),
             order: Mutex::new((0..elements as usize).collect()),
         })
@@ -498,36 +658,34 @@ impl pub_sub::GuestPublisher for Arc<MyPublisher> {
                     Err(e) => panic!("allocate: {}", e.message()),
                 }
             }
+            // unread messages must not block the publisher
+            if self.remove_oldest() {
+                continue;
+            }
             // Any of them is sufficient. The host can withdraw leases to fulfil this, so start with
             // the oldest one: `select_all` doesn't ask for more after the first success.
             let released = (order.iter()).map(|i| Box::pin(mem(&self.pool[*i]).released()));
             futures::future::select_all(released).await;
         }
     }
-    fn publish(&self, value: MemoryBlock) -> Result<(), Error> {
-        use futures::Future;
+    async fn publish(&self, value: MemoryBlock) -> Result<(), Error> {
         let lease = mem(&value).lease()?;
-        for i in self.subscribers.lock().unwrap().iter_mut() {
-            let new_buffer = mem_clone(&lease);
-            let fut = i.write(vec![new_buffer]).into_future();
-            let waker = futures::task::Waker::noop();
-            let mut ctx = futures::task::Context::from_waker(&waker);
-            let mut pinned = std::pin::pin!(fut);
-            match pinned.as_mut().poll(&mut ctx) {
-                std::task::Poll::Ready(_) => {}
-                std::task::Poll::Pending => (),
+        let number = self.published.fetch_add(1, Ordering::Relaxed);
+        let queues = self.subscribers.lock().unwrap().clone();
+        let mut gone = Vec::new();
+        for queue in queues {
+            if !queue.push(number, mem_clone(&lease)) {
+                gone.push(queue);
             }
-            // a pending write is dropped here: slow subscribers miss values (see README)
         }
+        (self.subscribers.lock().unwrap()).retain(|q| !gone.iter().any(|g| Arc::ptr_eq(g, q)));
         Ok(())
     }
     fn subscribers(&self) -> pub_sub::Subscriber {
         pub_sub::Subscriber::new(Clone::clone(self))
     }
 
-    fn get_stream(&self) -> wit_bindgen::StreamReader<MemoryBlock> {
-        let s = wit_stream::new::<MemoryBlock>();
-        self.subscribers.lock().unwrap().push(s.0);
-        s.1
+    fn get_stream(&self, queue: u32) -> wit_bindgen::StreamReader<MemoryBlock> {
+        self.subscribe(queue)
     }
 }

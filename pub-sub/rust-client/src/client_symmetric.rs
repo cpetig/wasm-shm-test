@@ -1101,10 +1101,14 @@ pub mod test {
             }
             impl Subscriber {
                 #[allow(unused_unsafe, clippy::all)]
-                /// subscribers receive memory handles
+                /// Subscribers receive memory handles, everything published from now on.
+                /// Up to `queue` unread messages are kept for a slow subscriber, then
+                /// the oldest one is lost for each new one. So 1 (or 0) means: only the latest.
+                /// All queues together can't keep more messages than there are buffers.
                 #[allow(async_fn_in_trait)]
                 pub fn get_stream(
                     &self,
+                    queue: u32,
                 ) -> wit_bindgen::rt::async_support::StreamReader<MemoryBlock> {
                     unsafe {
                         #[cfg_attr(not(target_arch = "wasm32"), link(name = "pub_sub"))]
@@ -1117,10 +1121,12 @@ pub mod test {
                             )]
                             fn testX3AshmX2Fpub_subX00X5BmethodX5DsubscriberX2Eget_stream(
                                 arg0: *mut u8,
+                                arg1: i32,
                             ) -> *mut u8;
                         }
                         let ret = testX3AshmX2Fpub_subX00X5BmethodX5DsubscriberX2Eget_stream(
                             (self).handle() as *mut u8,
+                            _rt::as_i32(&queue),
                         );
                         wit_bindgen::rt::async_support::StreamReader::new(
                             ret,
@@ -1213,6 +1219,7 @@ pub mod test {
                 #[allow(async_fn_in_trait)]
                 pub fn get_stream(
                     &self,
+                    queue: u32,
                 ) -> wit_bindgen::rt::async_support::StreamReader<MemoryBlock> {
                     unsafe {
                         #[cfg_attr(not(target_arch = "wasm32"), link(name = "pub_sub"))]
@@ -1225,10 +1232,12 @@ pub mod test {
                             )]
                             fn testX3AshmX2Fpub_subX00X5BmethodX5DpublisherX2Eget_stream(
                                 arg0: *mut u8,
+                                arg1: i32,
                             ) -> *mut u8;
                         }
                         let ret = testX3AshmX2Fpub_subX00X5BmethodX5DpublisherX2Eget_stream(
                             (self).handle() as *mut u8,
+                            _rt::as_i32(&queue),
                         );
                         wit_bindgen::rt::async_support::StreamReader::new(
                             ret,
@@ -1239,7 +1248,8 @@ pub mod test {
             }
             impl Publisher {
                 #[allow(unused_unsafe, clippy::all)]
-                /// Get a buffer to write to. This waits while all buffers are in use,
+                /// Get a buffer to write to. If there is none the oldest unread messages are
+                /// removed from the queues. This waits while all buffers are in use,
                 /// that is until all subscribers dropped their handles to one of them
                 /// (or a publisher drops its buffer without publishing it).
                 #[allow(async_fn_in_trait)]
@@ -1294,9 +1304,11 @@ pub mod test {
                 #[allow(unused_unsafe, clippy::all)]
                 /// Send a lease of the valid bytes to all subscribers. This doesn't have to
                 /// be a buffer from `allocate`: existing data is forwarded without a copy.
+                /// This never waits for a subscriber. All queued messages get delivered, even if the
+                /// publisher is dropped before.
                 /// Fails like `lease`, e.g. if the buffer is still attached (`busy`).
                 #[allow(async_fn_in_trait)]
-                pub fn publish(
+                pub async fn publish(
                     &self,
                     value: MemoryBlock,
                 ) -> ::core::result::Result<(), Error> {
@@ -1319,30 +1331,38 @@ pub mod test {
                                 arg0: *mut u8,
                                 arg1: *mut u8,
                                 arg2: *mut u8,
-                            );
+                            ) -> *mut u8;
                         }
-                        testX3AshmX2Fpub_subX00X5BmethodX5DpublisherX2Epublish(
+                        let wait_for = testX3AshmX2Fpub_subX00X5BmethodX5DpublisherX2Epublish(
                             (self).handle() as *mut u8,
-                            (&value).take_handle() as *mut u8,
+                            (value).take_handle() as *mut u8,
                             ptr0,
-                        );
-                        let l1 = i32::from(*ptr0.add(0).cast::<u8>());
-                        match l1 {
-                            0 => {
-                                let e = ();
-                                Ok(e)
-                            }
-                            1 => {
-                                let e = {
-                                    let l2 = i32::from(*ptr0.add(1).cast::<u8>());
-                                    super::super::super::test::shm::exchange::Error::_lift(
-                                        l2 as u8,
-                                    )
-                                };
-                                Err(e)
-                            }
-                            _ => _rt::invalid_enum_discriminant(),
-                        }
+                        ) as usize;
+                        let result_ptr = ptr0 as usize;
+                        wit_bindgen::rt::async_support::await_result(
+                                wait_for,
+                                move || {
+                                    let ptr0 = result_ptr as *mut u8;
+                                    let l1 = i32::from(*ptr0.add(0).cast::<u8>());
+                                    match l1 {
+                                        0 => {
+                                            let e = ();
+                                            Ok(e)
+                                        }
+                                        1 => {
+                                            let e = {
+                                                let l2 = i32::from(*ptr0.add(1).cast::<u8>());
+                                                super::super::super::test::shm::exchange::Error::_lift(
+                                                    l2 as u8,
+                                                )
+                                            };
+                                            Err(e)
+                                        }
+                                        _ => _rt::invalid_enum_discriminant(),
+                                    }
+                                },
+                            )
+                            .await
                     }
                 }
             }
@@ -1566,8 +1586,8 @@ pub mod wit_stream {
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 1814] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x99\x0d\x01A\x02\x01\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 1828] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xa7\x0d\x01A\x02\x01\
 A\x07\x01B5\x04\0\x07address\x03\x01\x01y\x04\0\x05bytes\x03\0\x01\x01r\x02\x05s\
 tart\x02\x03end\x02\x04\0\x12initialized-region\x03\0\x03\x01i\0\x01r\x02\x04add\
 r\x05\x04size\x02\x04\0\x0bmemory-area\x03\0\x06\x01n\x02\x05write\x06shared\x04\
@@ -1596,16 +1616,17 @@ y-block.read\x01$\x01@\x01\x06buffer\x07\0\x0f\x04\0![static]memory-block.create
 \0\0\x05bytes\x02\x03\0\0\x05error\x01B\x1d\x02\x03\x02\x01\x01\x04\0\x0cmemory-\
 block\x03\0\0\x02\x03\x02\x01\x02\x04\0\x05bytes\x03\0\x02\x02\x03\x02\x01\x03\x04\
 \0\x05error\x03\0\x04\x04\0\x0asubscriber\x03\x01\x04\0\x09publisher\x03\x01\x01\
-h\x06\x01i\x01\x01f\x01\x09\x01@\x01\x04self\x08\0\x0a\x04\0\x1d[method]subscrib\
-er.get-stream\x01\x0b\x01i\x06\x01@\x01\x08original\x08\0\x0c\x04\0\x18[static]s\
-ubscriber.clone\x01\x0d\x01i\x07\x01@\x02\x08elementsy\x0celement-size\x03\0\x0e\
-\x04\0\x16[constructor]publisher\x01\x0f\x01h\x07\x01@\x01\x04self\x10\0\x0c\x04\
-\0\x1d[method]publisher.subscribers\x01\x11\x01@\x01\x04self\x10\0\x0a\x04\0\x1c\
-[method]publisher.get-stream\x01\x12\x01C\x01\x04self\x10\0\x09\x04\0\x1a[method\
-]publisher.allocate\x01\x13\x01j\0\x01\x05\x01@\x02\x04self\x10\x05value\x09\0\x14\
-\x04\0\x19[method]publisher.publish\x01\x15\x03\0\x10test:shm/pub-sub\x05\x04\x04\
-\0\x0ftest:shm/client\x04\0\x0b\x0c\x01\0\x06client\x03\0\0\0G\x09producers\x01\x0c\
-processed-by\x02\x0dwit-component\x070.264.0\x10wit-bindgen-rust\x060.64.1";
+h\x06\x01i\x01\x01f\x01\x09\x01@\x02\x04self\x08\x05queuey\0\x0a\x04\0\x1d[metho\
+d]subscriber.get-stream\x01\x0b\x01i\x06\x01@\x01\x08original\x08\0\x0c\x04\0\x18\
+[static]subscriber.clone\x01\x0d\x01i\x07\x01@\x02\x08elementsy\x0celement-size\x03\
+\0\x0e\x04\0\x16[constructor]publisher\x01\x0f\x01h\x07\x01@\x01\x04self\x10\0\x0c\
+\x04\0\x1d[method]publisher.subscribers\x01\x11\x01@\x02\x04self\x10\x05queuey\0\
+\x0a\x04\0\x1c[method]publisher.get-stream\x01\x12\x01C\x01\x04self\x10\0\x09\x04\
+\0\x1a[method]publisher.allocate\x01\x13\x01j\0\x01\x05\x01C\x02\x04self\x10\x05\
+value\x09\0\x14\x04\0\x19[method]publisher.publish\x01\x15\x03\0\x10test:shm/pub\
+-sub\x05\x04\x04\0\x0ftest:shm/client\x04\0\x0b\x0c\x01\0\x06client\x03\0\0\0G\x09\
+producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.264.0\x10wit-bindgen-rus\
+t\x060.64.1";
 #[cfg(not(target_family = "wasm"))]
 const _: () = {
     #[unsafe(export_name = "__wit_bindgen_world_testX3AshmX2Fclient")]
