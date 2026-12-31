@@ -79,8 +79,11 @@ filter() { [ "$1" = rust ] && echo "$FILTER" || echo "$OUT/$1-filter"; }
 run() {
     LD_LIBRARY_PATH=$(filter "$2"):$PUB_SUB:$STREAM:$EXECUTOR timeout 60 "$(app "$1")"
 }
+# the stream library reports each operation on stdout by default
+without_trace() { grep -vE '^[0-9]+ Stream' "$1"; }
 # Rust on both sides
-run rust rust >"$OUT/expected.log"
+run rust rust >"$OUT/rust.log"
+without_trace "$OUT/rust.log" >"$OUT/expected.log"
 result=0
 for caller in "${CALLERS[@]}"; do
     for callee in rust c cpp; do
@@ -88,7 +91,7 @@ for caller in "${CALLERS[@]}"; do
         log=$OUT/$caller-$callee.log
         status=0
         run $caller $callee >"$log" 2>"$log.err" || status=$?
-        if [ $status = 0 ] && cmp -s "$OUT/expected.log" "$log"; then
+        if [ $status = 0 ] && cmp -s "$OUT/expected.log" <(without_trace "$log"); then
             echo "ok      $name"
         else
             echo "FAILED  $name (exit code $status)"

@@ -9,6 +9,9 @@
 namespace flat = wit::flat;
 // not the struct for copying, which has the same name
 using FlatReading = flat_types::test_typed_analysis::Reading;
+using FlatEvent = flat_types::test_typed_analysis::Event;
+using FlatChecks = flat_types::test_typed_analysis::Checks;
+using FlatLevel = flat_types::test_typed_analysis::Level;
 using namespace ::test::shm::exchange;
 
 /// The argument is accessible until the result of this function gets destroyed
@@ -78,6 +81,57 @@ Ramp(uint32_t count, float step, Output<flat::List<float>> result) {
       return false;
     for (uint32_t i = 0; i < count; ++i)
       samples[i] = static_cast<float>(i) * step;
+    return true;
+  });
+}
+
+void Pause(bool active) {
+  if (active)
+    wit::backpressure_inc();
+  else
+    wit::backpressure_dec();
+}
+
+wit::Task<std::expected<Reply<flat::List<FlatEvent>>, CallError>>
+Watch(Input<flat::List<float>> samples, wit::FutureReader<float> limit_reader, Checks checks,
+      Output<flat::List<FlatEvent>> result) {
+  // already accessible while this waits
+  auto access = view(samples);
+  const flat::List<float> &values = *access;
+  const float limit = co_await limit_reader.read();
+  auto enabled = [&](Checks check) { return (checks & check) == check; };
+  // calls `f` with the position, the new value and the level
+  auto crossings = [&](auto f) {
+    uint32_t count = 0;
+    for (uint32_t i = 1; i < values.size(); ++i) {
+      const bool before = values[i - 1] >= limit, now = values[i] >= limit;
+      if (!before && now && enabled(Checks::kRising))
+        f(count++, i, values[i], values[i] >= 2 * limit ? FlatLevel::kAlarm : FlatLevel::kWarning);
+      else if (before && !now && enabled(Checks::kFalling))
+        f(count++, i, values[i], FlatLevel::kInfo);
+    }
+    return count;
+  };
+  co_return result.Fill([&](flat::Writer &w, flat::List<FlatEvent> &list) {
+    const uint32_t count = crossings([](uint32_t, uint32_t, float, FlatLevel) {});
+    FlatEvent *events = w.Allocate(list, std::max(count, 1u) + 2);
+    if (events == nullptr)
+      return false;
+    crossings([&](uint32_t index, uint32_t position, float value, FlatLevel level) {
+      auto &crossing = events[index].emplace_crossing();
+      crossing.Get<0>() = position;
+      crossing.Get<1>() = value;
+      crossing.Get<2>() = level;
+    });
+    if (count == 0) {
+      // the type inside of shared memory differs from the one of the parameter
+      events[0].emplace_quiet() =
+          (enabled(Checks::kRising) ? FlatChecks::kRising : FlatChecks::k_None) |
+          (enabled(Checks::kFalling) ? FlatChecks::kFalling : FlatChecks::k_None);
+    }
+    FlatEvent *last = events + std::max(count, 1u);
+    w.Set(last[0].emplace_message(), std::to_string(values.size()) + " samples");
+    last[1].emplace_end();
     return true;
   });
 }

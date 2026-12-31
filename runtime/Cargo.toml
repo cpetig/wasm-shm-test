@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 anyhow = "1.0.93"
+flat = { path = "../flat-types-rust" }
 libc = "0.2.166"
 tokio = "1.47.1"
 wasmtime = "52.0.1"

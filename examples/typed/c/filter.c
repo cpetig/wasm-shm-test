@@ -8,6 +8,8 @@
 #define READINGS(name) filter_flat_list_test_typed_analysis_reading_##name
 #define SUMMARY(name) filter_flat_result_list_string_string_##name
 #define SAMPLES(name) filter_flat_list_f32_##name
+#define EVENTS(name) filter_flat_list_test_typed_analysis_event_##name
+typedef filter_flat_test_typed_analysis_event_t event_t;
 typedef filter_flat_test_typed_analysis_reading_t reading_t;
 typedef test_shm_exchange_borrow_memory_block_t buffer_t;
 
@@ -148,6 +150,134 @@ filter_callback_code_t exports_test_typed_analysis_ramp(uint32_t count, float st
 filter_callback_code_t exports_test_typed_analysis_ramp_callback(filter_event_t *event) {
   (void) event;
   return FILTER_CALLBACK_CODE_EXIT;
+}
+
+void exports_test_typed_analysis_pause(bool active) {
+  if (active) {
+    filter_backpressure_inc();
+  } else {
+    filter_backpressure_dec();
+  }
+}
+
+struct watch_task {
+  SAMPLES(borrow_t) argument;
+  // already accessible while this waits
+  filter_shm_reader_t reader;
+  const SAMPLES(t) *samples;
+  exports_test_typed_analysis_future_f32_t future;
+  float limit;
+  exports_test_typed_analysis_checks_t checks;
+  buffer_t result_buffer;
+  filter_waitable_set_t set;
+};
+
+#ifdef __wasm_libcall_thread_context__
+static _Thread_local struct watch_task *current_task = NULL;
+static void set_task(struct watch_task *task) { current_task = task; }
+static struct watch_task *get_task(void) { return current_task; }
+#else
+static void set_task(struct watch_task *task) { filter_context_set_0(task); }
+static struct watch_task *get_task(void) { return (struct watch_task *) filter_context_get_0(); }
+#endif
+
+// Without `events` this only counts them
+static uint32_t find_crossings(const struct watch_task *task, event_t *events) {
+  const float *values = SAMPLES(data)(task->samples);
+  uint32_t count = 0;
+  for (uint32_t i = 1; i < task->samples->len; ++i) {
+    bool before = values[i - 1] >= task->limit, now = values[i] >= task->limit;
+    bool rising = !before && now && (task->checks & EXPORTS_TEST_TYPED_ANALYSIS_CHECKS_RISING);
+    bool falling = before && !now && (task->checks & EXPORTS_TEST_TYPED_ANALYSIS_CHECKS_FALLING);
+    if (!rising && !falling) {
+      continue;
+    }
+    if (events != NULL) {
+      event_t *event = &events[count];
+      event->tag = FILTER_FLAT_TEST_TYPED_ANALYSIS_EVENT_CROSSING;
+      event->val.crossing.f0 = i;
+      event->val.crossing.f1 = values[i];
+      event->val.crossing.f2 = falling ? FILTER_FLAT_TEST_TYPED_ANALYSIS_LEVEL_INFO
+          : values[i] >= 2 * task->limit ? FILTER_FLAT_TEST_TYPED_ANALYSIS_LEVEL_ALARM
+          : FILTER_FLAT_TEST_TYPED_ANALYSIS_LEVEL_WARNING;
+    }
+    ++count;
+  }
+  return count;
+}
+
+static bool fill_events(filter_shm_writer_t *w, EVENTS(t) *list, void *context) {
+  const struct watch_task *task = (const struct watch_task *) context;
+  uint32_t count = find_crossings(task, NULL);
+  uint32_t used = count > 0 ? count : 1;
+  event_t *events = EVENTS(allocate)(w, list, used + 2);
+  if (events == NULL) {
+    return false;
+  }
+  find_crossings(task, events);
+  if (count == 0) {
+    events[0].tag = FILTER_FLAT_TEST_TYPED_ANALYSIS_EVENT_QUIET;
+    // the bits are the same as in the parameter
+    events[0].val.quiet = task->checks;
+  }
+  char text[32];
+  int len = snprintf(text, sizeof(text), "%u samples", (unsigned) task->samples->len);
+  events[used].tag = FILTER_FLAT_TEST_TYPED_ANALYSIS_EVENT_MESSAGE;
+  events[used + 1].tag = FILTER_FLAT_TEST_TYPED_ANALYSIS_EVENT_END;
+  return filter_flat_string_set(w, &events[used].val.message, text, (size_t) len);
+}
+
+static filter_callback_code_t finish_watch(struct watch_task *task, bool cancelled) {
+  exports_test_typed_analysis_returned_t ret;
+  if (!cancelled) {
+    check(EVENTS(fill)(task->result_buffer, fill_events, task, &ret));
+  }
+  filter_shm_close(&task->reader);
+  // everything borrowed has to be dropped before the call ends
+  SAMPLES(drop_borrow)(task->argument);
+  test_shm_exchange_memory_block_drop_borrow(task->result_buffer);
+  exports_test_typed_analysis_future_f32_drop_readable(task->future);
+  if (task->set != 0) {
+    filter_waitable_set_drop(task->set);
+  }
+  free(task);
+  if (cancelled) {
+    filter_task_cancel();
+  } else {
+    exports_test_typed_analysis_watch_return(ret);
+  }
+  return FILTER_CALLBACK_CODE_EXIT;
+}
+
+filter_callback_code_t exports_test_typed_analysis_watch(SAMPLES(borrow_t) samples, exports_test_typed_analysis_future_f32_t limit, exports_test_typed_analysis_checks_t checks, buffer_t result_buffer) {
+  struct watch_task *task = (struct watch_task *) calloc(1, sizeof(*task));
+  if (task == NULL) {
+    abort();
+  }
+  task->argument = samples;
+  task->future = limit;
+  task->checks = checks;
+  task->result_buffer = result_buffer;
+  check(SAMPLES(read)(samples, &task->reader, &task->samples));
+  filter_waitable_status_t status = exports_test_typed_analysis_future_f32_read(limit, &task->limit);
+  if (status != FILTER_WAITABLE_STATUS_BLOCKED) {
+    return finish_watch(task, false);
+  }
+  task->set = filter_waitable_set_new();
+  filter_waitable_join(limit, task->set);
+  set_task(task);
+  return FILTER_CALLBACK_CODE_WAIT(task->set);
+}
+
+filter_callback_code_t exports_test_typed_analysis_watch_callback(filter_event_t *event) {
+  struct watch_task *task = get_task();
+  set_task(NULL);
+  filter_waitable_join(task->future, 0);
+  bool cancelled = event->event == FILTER_EVENT_CANCEL;
+  if (cancelled) {
+    exports_test_typed_analysis_future_f32_cancel_read(task->future);
+  }
+  return finish_watch(task, cancelled);
 }
 
 struct exports_test_typed_analysis_accumulator_t {

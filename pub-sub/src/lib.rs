@@ -28,6 +28,9 @@ struct LockTable {
     ranges: Mutex<Vec<RangeLock>>,
     // calls of `released`, to check again after something changed
     waiting: Mutex<Vec<EventGenerator>>,
+    // contents checked by `detach-checked`: start, size and type. Attaching a part of it
+    // for writing removes it.
+    checked: Mutex<Vec<(usize, u32, Vec<u8>)>>,
 }
 
 #[cfg(feature = "symmetric")]
@@ -167,6 +170,10 @@ impl MyMemory {
         if locks.iter().any(|l| l.start < end && start < l.end && (write || l.write)) {
             return false;
         }
+        if write {
+            let mut checked = self.locks.checked.lock().unwrap();
+            checked.retain(|c| c.0 >= end || start >= c.0 + c.1 as usize);
+        }
         locks.push(RangeLock {
             owner,
             start,
@@ -267,6 +274,34 @@ impl exchange::GuestMemoryBlock for Arc<MyMemory> {
                 self.read_consumed.fetch_add(consumed, Ordering::Release);
             }
         }
+    }
+    fn detach_checked(&self, consumed: Bytes, schema: Vec<u8>) -> Result<(), Error> {
+        let schema_error = "invalid description of a type";
+        let parsed = flat::schema::Schema::parse(&schema).expect(schema_error);
+        let owner = Arc::as_ptr(self);
+        let is_writer = (self.locks.ranges.lock().unwrap().iter())
+            .rfind(|l| std::ptr::eq(l.owner, owner))
+            .expect("detach without attach")
+            .write;
+        if !is_writer {
+            self.detach(consumed);
+            return Err(Error::ReadOnly);
+        }
+        let size = consumed.min(self.capacity);
+        // Safety: this block is still locked for us
+        let contents = unsafe { std::slice::from_raw_parts(self.address, size as usize) };
+        let valid = parsed.check(contents);
+        if valid {
+            let start = self.address as usize;
+            self.locks.checked.lock().unwrap().push((start, size, schema));
+        }
+        self.detach(if valid { size } else { 0 });
+        valid.then_some(()).ok_or(Error::Invalid)
+    }
+    fn is_checked(&self, schema: Vec<u8>) -> bool {
+        let (start, size) = (self.address as usize, self.written.load(Ordering::Relaxed));
+        (self.locks.checked.lock().unwrap().iter())
+            .any(|c| c.0 == start && c.1 == size && c.2 == schema)
     }
     fn minimum_size(&self) -> Bytes {
         0

@@ -118,6 +118,8 @@ pub mod test {
                 /// lease: there are no valid bytes to publish,
                 /// attach, read and others: the host has withdrawn this lease (see released)
                 Empty,
+                /// detach-checked: the contents are not a valid value of this type
+                Invalid,
             }
             impl Error {
                 pub fn name(&self) -> &'static str {
@@ -130,6 +132,7 @@ pub mod test {
                         Error::Overlap => "overlap",
                         Error::OutOfRange => "out-of-range",
                         Error::Empty => "empty",
+                        Error::Invalid => "invalid",
                     }
                 }
                 pub fn message(&self) -> &'static str {
@@ -155,7 +158,13 @@ pub mod test {
                         Error::OutOfRange => {
                             "create-partition: start+size exceeds the block, or size is 0"
                         }
-                        Error::Empty => "lease: there are no valid bytes to publish",
+                        Error::Empty => {
+                            "lease: there are no valid bytes to publish,
+            attach, read and others: the host has withdrawn this lease (see released)"
+                        }
+                        Error::Invalid => {
+                            "detach-checked: the contents are not a valid value of this type"
+                        }
                     }
                 }
             }
@@ -195,6 +204,7 @@ pub mod test {
                         5 => Error::Overlap,
                         6 => Error::OutOfRange,
                         7 => Error::Empty,
+                        8 => Error::Invalid,
                         _ => panic!("invalid enum discriminant"),
                     }
                 }
@@ -453,6 +463,113 @@ pub mod test {
                             (self).handle() as *mut u8,
                             _rt::as_i32(consumed),
                         );
+                    }
+                }
+            }
+            impl MemoryBlock {
+                #[allow(unused_unsafe, clippy::all)]
+                /// `detach` after writing, and the host checks that the contents are a
+                /// valid value of this type: relative offsets (bounds, alignment and no
+                /// overlap), discriminants, flags, bool, char and UTF-8.
+                /// The host remembers a successful check until somebody attaches a
+                /// part of these bytes for writing. After an error the block is detached as
+                /// well, but without any valid bytes, so there is nothing to publish.
+                /// - `invalid`: the contents are wrong
+                /// - `read-only`: it wasn't attached for writing, nothing got checked
+                /// The type is described as in the module `schema` of flat-types-rust, it
+                /// is a bug (trap) to pass anything else.
+                #[allow(async_fn_in_trait)]
+                pub fn detach_checked(
+                    &self,
+                    consumed: Bytes,
+                    schema: &[u8],
+                ) -> ::core::result::Result<(), Error> {
+                    let mut _deallocate = wit_bindgen::rt::ArgumentBuffers::new();
+                    unsafe {
+                        #[repr(align(1))]
+                        struct RetArea([::core::mem::MaybeUninit<u8>; 2]);
+                        let mut ret_area = RetArea(
+                            [::core::mem::MaybeUninit::uninit(); 2],
+                        );
+                        let (ptr0, len0) = wit_bindgen::rt::keep_alive(
+                            schema,
+                            &mut _deallocate,
+                        );
+                        let ptr1 = ret_area.0.as_mut_ptr().cast::<u8>();
+                        #[cfg_attr(not(target_arch = "wasm32"), link(name = "pub_sub"))]
+                        #[link(wasm_import_module = "test:shm/exchange")]
+                        unsafe extern "C" {
+                            #[allow(non_snake_case)]
+                            #[cfg_attr(
+                                target_arch = "wasm32",
+                                link_name = "[method]memory-block.detach-checked"
+                            )]
+                            fn testX3AshmX2FexchangeX00X5BmethodX5Dmemory_blockX2Edetach_checked(
+                                arg0: *mut u8,
+                                arg1: i32,
+                                arg2: *mut u8,
+                                arg3: usize,
+                                arg4: *mut u8,
+                            );
+                        }
+                        testX3AshmX2FexchangeX00X5BmethodX5Dmemory_blockX2Edetach_checked(
+                            (self).handle() as *mut u8,
+                            _rt::as_i32(consumed),
+                            ptr0.cast_mut(),
+                            len0,
+                            ptr1,
+                        );
+                        let l2 = i32::from(*ptr1.add(0).cast::<u8>());
+                        match l2 {
+                            0 => {
+                                let e = ();
+                                Ok(e)
+                            }
+                            1 => {
+                                let e = {
+                                    let l3 = i32::from(*ptr1.add(1).cast::<u8>());
+                                    Error::_lift(l3 as u8)
+                                };
+                                Err(e)
+                            }
+                            _ => _rt::invalid_enum_discriminant(),
+                        }
+                    }
+                }
+            }
+            impl MemoryBlock {
+                #[allow(unused_unsafe, clippy::all)]
+                /// Did the host check that the valid bytes are a value of exactly this
+                /// type? This includes leases of a checked block. Otherwise (e.g. the host doesn't
+                /// check at all) the reader has to do this before it relies on it.
+                #[allow(async_fn_in_trait)]
+                pub fn is_checked(&self, schema: &[u8]) -> bool {
+                    let mut _deallocate = wit_bindgen::rt::ArgumentBuffers::new();
+                    unsafe {
+                        let (ptr0, len0) = wit_bindgen::rt::keep_alive(
+                            schema,
+                            &mut _deallocate,
+                        );
+                        #[cfg_attr(not(target_arch = "wasm32"), link(name = "pub_sub"))]
+                        #[link(wasm_import_module = "test:shm/exchange")]
+                        unsafe extern "C" {
+                            #[allow(non_snake_case)]
+                            #[cfg_attr(
+                                target_arch = "wasm32",
+                                link_name = "[method]memory-block.is-checked"
+                            )]
+                            fn testX3AshmX2FexchangeX00X5BmethodX5Dmemory_blockX2Eis_checked(
+                                arg0: *mut u8,
+                                arg1: *mut u8,
+                                arg2: usize,
+                            ) -> i32;
+                        }
+                        let ret = testX3AshmX2FexchangeX00X5BmethodX5Dmemory_blockX2Eis_checked(
+                            (self).handle() as *mut u8,
+                            ptr0.cast_mut(),
+                            len0,
+                        );
+                        _rt::bool_lift(ret as u8)
                     }
                 }
             }
@@ -1372,6 +1489,7 @@ mod _rt {
             unsafe { core::hint::unreachable_unchecked() }
         }
     }
+    pub use alloc_crate::vec::Vec;
     pub unsafe fn bool_lift(val: u8) -> bool {
         if cfg!(debug_assertions) {
             match val {
@@ -1383,6 +1501,7 @@ mod _rt {
             val != 0
         }
     }
+    extern crate alloc as alloc_crate;
 }
 pub mod wit_stream {
     #![allow(dead_code, unused_variables, clippy::all)]
@@ -1444,44 +1563,46 @@ pub mod wit_stream {
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 1679] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x92\x0c\x01A\x02\x01\
-A\x07\x01B0\x04\0\x07address\x03\x01\x01y\x04\0\x05bytes\x03\0\x01\x01r\x02\x05s\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 1814] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\x99\x0d\x01A\x02\x01\
+A\x07\x01B5\x04\0\x07address\x03\x01\x01y\x04\0\x05bytes\x03\0\x01\x01r\x02\x05s\
 tart\x02\x03end\x02\x04\0\x12initialized-region\x03\0\x03\x01i\0\x01r\x02\x04add\
 r\x05\x04size\x02\x04\0\x0bmemory-area\x03\0\x06\x01n\x02\x05write\x06shared\x04\
-\0\x0eattach-options\x03\0\x08\x01m\x08\x0ano-storage\x04busy\x0awrong-size\x08i\
-nternal\x09read-only\x07overlap\x0cout-of-range\x05empty\x04\0\x05error\x03\0\x0a\
-\x01r\x04\x04size\x02\x05valid\x02\x09alignment\x02\x0dprefer-attach\x7f\x04\0\x0c\
-block-layout\x03\0\x0c\x04\0\x0cmemory-block\x03\x01\x01i\x0e\x01q\x03\x08in-pla\
-ce\0\0\x05other\x01\x0f\0\x08overflow\x01\x02\0\x04\0\x08returned\x03\0\x10\x01@\
-\x01\x04size\x02\0\x0f\x04\0\x19[constructor]memory-block\x01\x12\x01h\x0e\x01@\x01\
-\x04self\x13\0\x0f\x04\0\x1a[method]memory-block.clone\x01\x14\x01j\x01\x07\x01\x0b\
-\x01@\x02\x04self\x13\x03opt\x09\0\x15\x04\0\x1b[method]memory-block.attach\x01\x16\
-\x01@\x02\x04self\x13\x08consumed\x02\x01\0\x04\0\x1b[method]memory-block.detach\
-\x01\x17\x01@\x01\x04self\x13\0\x02\x04\0![method]memory-block.minimum-size\x01\x18\
-\x01@\x02\x05county\x04size\x02\0\x02\x04\0![static]memory-block.optimum-size\x01\
-\x19\x01j\0\x01\x0b\x01@\x01\x06buffer\x07\0\x1a\x04\0\x20[static]memory-block.a\
-dd-storage\x01\x1b\x01j\x01\x0f\x01\x0b\x01@\x04\x04self\x13\x05start\x02\x04siz\
-e\x02\x04mode\x09\0\x1c\x04\0%[method]memory-block.create-partition\x01\x1d\x01@\
-\x01\x04self\x13\0\x1c\x04\0\x1a[method]memory-block.lease\x01\x1e\x01@\x01\x04s\
-elf\x13\0\x0d\x04\0\x1b[method]memory-block.layout\x01\x1f\x01C\x01\x04self\x13\x01\
-\0\x04\0\x1d[method]memory-block.released\x01\x20\x01@\x02\x04self\x13\x04dest\x07\
-\0\x1a\x04\0\x19[method]memory-block.read\x01!\x01@\x01\x06buffer\x07\0\x0f\x04\0\
-![static]memory-block.create-local\x01\"\x03\0\x11test:shm/exchange\x05\0\x02\x03\
-\0\0\x0cmemory-block\x02\x03\0\0\x05bytes\x02\x03\0\0\x05error\x01B\x1d\x02\x03\x02\
-\x01\x01\x04\0\x0cmemory-block\x03\0\0\x02\x03\x02\x01\x02\x04\0\x05bytes\x03\0\x02\
-\x02\x03\x02\x01\x03\x04\0\x05error\x03\0\x04\x04\0\x0asubscriber\x03\x01\x04\0\x09\
-publisher\x03\x01\x01h\x06\x01i\x01\x01f\x01\x09\x01@\x01\x04self\x08\0\x0a\x04\0\
-\x1d[method]subscriber.get-stream\x01\x0b\x01i\x06\x01@\x01\x08original\x08\0\x0c\
-\x04\0\x18[static]subscriber.clone\x01\x0d\x01i\x07\x01@\x02\x08elementsy\x0cele\
-ment-size\x03\0\x0e\x04\0\x16[constructor]publisher\x01\x0f\x01h\x07\x01@\x01\x04\
-self\x10\0\x0c\x04\0\x1d[method]publisher.subscribers\x01\x11\x01@\x01\x04self\x10\
-\0\x0a\x04\0\x1c[method]publisher.get-stream\x01\x12\x01C\x01\x04self\x10\0\x09\x04\
-\0\x1a[method]publisher.allocate\x01\x13\x01j\0\x01\x05\x01@\x02\x04self\x10\x05\
-value\x09\0\x14\x04\0\x19[method]publisher.publish\x01\x15\x03\0\x10test:shm/pub\
--sub\x05\x04\x04\0\x0ftest:shm/client\x04\0\x0b\x0c\x01\0\x06client\x03\0\0\0G\x09\
-producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.264.0\x10wit-bindgen-rus\
-t\x060.64.1";
+\0\x0eattach-options\x03\0\x08\x01m\x09\x0ano-storage\x04busy\x0awrong-size\x08i\
+nternal\x09read-only\x07overlap\x0cout-of-range\x05empty\x07invalid\x04\0\x05err\
+or\x03\0\x0a\x01r\x04\x04size\x02\x05valid\x02\x09alignment\x02\x0dprefer-attach\
+\x7f\x04\0\x0cblock-layout\x03\0\x0c\x04\0\x0cmemory-block\x03\x01\x01i\x0e\x01q\
+\x03\x08in-place\0\0\x05other\x01\x0f\0\x08overflow\x01\x02\0\x04\0\x08returned\x03\
+\0\x10\x01@\x01\x04size\x02\0\x0f\x04\0\x19[constructor]memory-block\x01\x12\x01\
+h\x0e\x01@\x01\x04self\x13\0\x0f\x04\0\x1a[method]memory-block.clone\x01\x14\x01\
+j\x01\x07\x01\x0b\x01@\x02\x04self\x13\x03opt\x09\0\x15\x04\0\x1b[method]memory-\
+block.attach\x01\x16\x01@\x02\x04self\x13\x08consumed\x02\x01\0\x04\0\x1b[method\
+]memory-block.detach\x01\x17\x01p}\x01j\0\x01\x0b\x01@\x03\x04self\x13\x08consum\
+ed\x02\x06schema\x18\0\x19\x04\0#[method]memory-block.detach-checked\x01\x1a\x01\
+@\x02\x04self\x13\x06schema\x18\0\x7f\x04\0\x1f[method]memory-block.is-checked\x01\
+\x1b\x01@\x01\x04self\x13\0\x02\x04\0![method]memory-block.minimum-size\x01\x1c\x01\
+@\x02\x05county\x04size\x02\0\x02\x04\0![static]memory-block.optimum-size\x01\x1d\
+\x01@\x01\x06buffer\x07\0\x19\x04\0\x20[static]memory-block.add-storage\x01\x1e\x01\
+j\x01\x0f\x01\x0b\x01@\x04\x04self\x13\x05start\x02\x04size\x02\x04mode\x09\0\x1f\
+\x04\0%[method]memory-block.create-partition\x01\x20\x01@\x01\x04self\x13\0\x1f\x04\
+\0\x1a[method]memory-block.lease\x01!\x01@\x01\x04self\x13\0\x0d\x04\0\x1b[metho\
+d]memory-block.layout\x01\"\x01C\x01\x04self\x13\x01\0\x04\0\x1d[method]memory-b\
+lock.released\x01#\x01@\x02\x04self\x13\x04dest\x07\0\x19\x04\0\x19[method]memor\
+y-block.read\x01$\x01@\x01\x06buffer\x07\0\x0f\x04\0![static]memory-block.create\
+-local\x01%\x03\0\x11test:shm/exchange\x05\0\x02\x03\0\0\x0cmemory-block\x02\x03\
+\0\0\x05bytes\x02\x03\0\0\x05error\x01B\x1d\x02\x03\x02\x01\x01\x04\0\x0cmemory-\
+block\x03\0\0\x02\x03\x02\x01\x02\x04\0\x05bytes\x03\0\x02\x02\x03\x02\x01\x03\x04\
+\0\x05error\x03\0\x04\x04\0\x0asubscriber\x03\x01\x04\0\x09publisher\x03\x01\x01\
+h\x06\x01i\x01\x01f\x01\x09\x01@\x01\x04self\x08\0\x0a\x04\0\x1d[method]subscrib\
+er.get-stream\x01\x0b\x01i\x06\x01@\x01\x08original\x08\0\x0c\x04\0\x18[static]s\
+ubscriber.clone\x01\x0d\x01i\x07\x01@\x02\x08elementsy\x0celement-size\x03\0\x0e\
+\x04\0\x16[constructor]publisher\x01\x0f\x01h\x07\x01@\x01\x04self\x10\0\x0c\x04\
+\0\x1d[method]publisher.subscribers\x01\x11\x01@\x01\x04self\x10\0\x0a\x04\0\x1c\
+[method]publisher.get-stream\x01\x12\x01C\x01\x04self\x10\0\x09\x04\0\x1a[method\
+]publisher.allocate\x01\x13\x01j\0\x01\x05\x01@\x02\x04self\x10\x05value\x09\0\x14\
+\x04\0\x19[method]publisher.publish\x01\x15\x03\0\x10test:shm/pub-sub\x05\x04\x04\
+\0\x0ftest:shm/client\x04\0\x0b\x0c\x01\0\x06client\x03\0\0\0G\x09producers\x01\x0c\
+processed-by\x02\x0dwit-component\x070.264.0\x10wit-bindgen-rust\x060.64.1";
 #[cfg(not(target_family = "wasm"))]
 const _: () = {
     #[unsafe(export_name = "__wit_bindgen_world_testX3AshmX2Fclient")]

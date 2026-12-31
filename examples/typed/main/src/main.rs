@@ -1,6 +1,11 @@
 //! Creates arguments in shared memory and looks at the results in place
-use flat_types::test_typed_analysis::{Reading, ReadingCreator};
-use test::typed::analysis::{count, ramp, summarize, version, Accumulator};
+use flat_types::test_typed_analysis::{
+    self as types, Event, EventCase, EventView, Level, Reading, ReadingCreator,
+};
+use std::future::Future;
+use std::pin::pin;
+use std::task::Poll;
+use test::typed::analysis::{count, pause, ramp, summarize, version, watch, Accumulator, Checks};
 use wasm_shm::flat::{self, Assign, Creator, Error, Fill, View};
 use wasm_shm::{AttachOptions, Block, Buffer, CallError, Error as ShmError, MemoryBlock};
 
@@ -32,6 +37,103 @@ fn reading<'a>(
         None => w.none(),
     })?;
     w.finish()
+}
+
+/// one line for all events
+fn describe(events: Block<List<Event>>) -> String {
+    let event = |event: View<'_, Event>| match event.get() {
+        EventCase::Crossing(crossing) => {
+            let (position, value, level) = crossing.get();
+            let level = match level.get() {
+                Level::Info => "info",
+                Level::Warning => "warning",
+                Level::Alarm => "alarm",
+            };
+            format!("{} at {} ({level})", value.get(), position.get())
+        }
+        EventCase::Quiet(checks) => {
+            let rising = checks.get().contains(types::Checks::RISING);
+            let falling = checks.get().contains(types::Checks::FALLING);
+            format!("quiet ({}{})", rising as u8, falling as u8)
+        }
+        EventCase::Message(text) => text.as_str().to_string(),
+        EventCase::End => "end".to_string(),
+    };
+    let events = events.read(|v| v.iter().map(event).collect::<Vec<_>>());
+    events.expect("valid events").join(", ")
+}
+
+/// calls which have to wait in the callee, while it uses the memory
+async fn waiting() {
+    let mut storage = Buffer::new(64);
+    let samples = [1.0, 2.0, 5.0, 1.0, 3.0];
+    let samples = storage
+        .fill(|w: Creator<'_, List<f32>>| w.copy_from_slice(&samples))
+        .unwrap();
+    let mut buffer = Buffer::new(1024);
+    let both = Checks::RISING | Checks::FALLING;
+
+    let (limit, reader) = wit_future::new::<f32>(|| 0.0);
+    let result = {
+        let mut call = pin!(watch(&samples, reader, both, &mut buffer));
+        std::future::poll_fn(|cx| {
+            assert!(call.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        limit.write(2.5).await.expect("the callee reads the limit");
+        call.await.unwrap()
+    };
+    println!("ok: waited for {}", describe(result));
+
+    // give up, then all of the memory has to be available again
+    let (limit, reader) = wit_future::new::<f32>(|| 0.0);
+    {
+        let mut call = Box::pin(watch(&samples, reader, both, &mut buffer));
+        std::future::poll_fn(|cx| {
+            assert!(call.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+    }
+    assert!(limit.write(2.5).await.is_err());
+    let (limit, reader) = wit_future::new::<f32>(|| 0.0);
+    let (written, result) = futures::join!(
+        limit.write(9.0),
+        watch(&samples, reader, Checks::FALLING, &mut buffer)
+    );
+    written.unwrap();
+    println!("ok: cancelled, then {}", describe(result.unwrap()));
+
+    // the callee doesn't start yet: give up one of the calls, and finish the other one
+    pause(true);
+    let mut other_buffer = Buffer::new(1024);
+    let (_unused, other_reader) = wit_future::new::<f32>(|| 0.0);
+    let (limit, reader) = wit_future::new::<f32>(|| 0.0);
+    let result = {
+        let mut call = pin!(watch(&samples, reader, Checks::RISING, &mut buffer));
+        {
+            let mut other = Box::pin(watch(&samples, other_reader, both, &mut other_buffer));
+            std::future::poll_fn(|cx| {
+                assert!(other.as_mut().poll(cx).is_pending());
+                assert!(call.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
+        pause(false);
+        let (written, result) = futures::join!(limit.write(3.0), call);
+        written.unwrap();
+        result.unwrap()
+    };
+    println!("ok: delayed, then {}", describe(result));
+    other_buffer
+        .fill(|w: Creator<'_, List<f32>>| w.copy_from_slice(&[]))
+        .expect("the cancelled call released its buffer");
+    drop(samples);
+    storage
+        .fill(|w: Creator<'_, List<f32>>| w.copy_from_slice(&[]))
+        .expect("nobody uses the samples any more");
 }
 
 fn main() {
@@ -126,6 +228,8 @@ fn main() {
     })
     .unwrap();
     println!("ok: async function returned 20000 samples");
+
+    wit_bindgen::block_on(waiting());
 
     // methods, and passing a result on as an argument without touching it
     let accumulator = Accumulator::new();

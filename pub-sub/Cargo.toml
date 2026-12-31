@@ -28,6 +28,7 @@ futures.workspace = true
 wit-bindgen = { workspace = true }
 symmetric_executor = { workspace = true, optional = true }
 symmetric_stream = { workspace = true, optional = true }
+flat = { path = "../flat-types-rust", optional = true }
 
 [build-dependencies]
 symmetric-link-search = { workspace = true, optional = true }
@@ -40,4 +41,4 @@ default = ["canonical"]
 # component model canonical ABI, for wasm32-wasip3
 canonical = ["wit-bindgen/canonical"]
 # build option: native shared library using the symmetric ABI, also implements test:shm/exchange
-symmetric = ["dep:symmetric_executor", "dep:symmetric_stream", "dep:symmetric-link-search", "wit-bindgen/symmetric"]
+symmetric = ["dep:flat", "dep:symmetric_executor", "dep:symmetric_stream", "dep:symmetric-link-search", "wit-bindgen/symmetric"]

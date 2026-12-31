@@ -353,25 +353,13 @@ the component remains `list<reading>`. That is what the rewriting can't provide:
 - The host knows the type of the contents, so it can validate them and
   translate handles.
 
-**Validation (not implemented).** The host should check the contents once when
-they are published: relative pointers (bounds and alignment), discriminants,
-`bool`, `char` and UTF-8. The lease guarantees that the result of this check stays true, and the
-host can remember "valid as type T" to skip it when the block is forwarded. The
-cost depends on the type: `list<u8>` or `list<f32>` only need the bounds of one
-pointer. For calls the type is known from the signature. `publish` and
-`stream<memory-block>` of pub-sub would need a typed variant. Until then the
-readers have to check: `flat-types-rust` does this at each access. The generated
-C and C++ code checks the whole block once after attaching it, as the host would.
-This is only sound because the contents of a lease don't change.
-
-Such a check needs a limit: many lists can refer to the same elements, then the time is
-quadratic (or worse) in the size of the block. So the data must not
-overlap. The C and C++ code enforces this by a budget: all lists and strings together
-can't be larger than the block.
+**Checking the contents.** For calls the host knows the type from the signature. The prototype has to be told, see
+[below](#checking-the-contents).
 
 **What is missing.**
 
-1. **Validation** by the host, see above.
+1. **Types of streams.** `publish` and `stream<memory-block>` of pub-sub don't have a type, see
+   [Checking the contents](#checking-the-contents).
 2. **Exclusive borrow.** The callee can `clone` the borrowed result buffer and
    use it after the call. It can't change published data this way, but it can
    see later contents, or block the owner by keeping it attached. The canonical
@@ -394,6 +382,54 @@ can't be larger than the block.
 8. **Built-ins.** `attach`, `detach`, `read` and `add-storage` refer to a linear
    memory, so they should be canonical built-ins with a `memory` option instead of
    functions of a host interface.
+
+### Checking the contents
+
+A receiver must not rely on relative pointers, discriminants or text from somebody else. The host checks them once, when
+the writer detaches the block, and remembers the result:
+
+```mermaid
+sequenceDiagram
+    participant W as Writer
+    participant H as Host
+    participant R as Reader
+    W->>H: attach(write)
+    Note over H: forget results for these bytes
+    W->>H: detach-checked(size, type)
+    Note over H: unmap, then check
+    alt invalid
+        H-->>W: error, no valid bytes: nothing to publish
+    else valid
+        H-->>W: ok
+        W->>H: lease
+        W->>R: call or publish
+        R->>H: is-checked(type)?
+        H-->>R: yes: no further checks
+    end
+```
+
+- **What.** Offsets (bounds and alignment), discriminants, unknown flags, `bool`, `char` and UTF-8. A `list<f32>` only
+  needs the bounds of one pointer.
+- **Which type.** A `memory-block` has no type, so the writer describes it by a few bytes. The format
+  ([`schema.rs`](flat-types-rust/src/schema.rs)) follows the binary format of component model types, without names. The
+  reader asks for *its own* type, so a writer can't cheat by naming a different one. With a canonical option the
+  host would know the type, and neither function would be visible.
+- **How long.** The result belongs to the range of bytes. Leases (and leases of them) refer to the same
+  bytes, so forwarding doesn't need another check. Attaching a part of the range for writing removes the result, no matter
+  whether by the block, its parent or a partition.
+- **Order.** Nobody may write between the check and the lease. So the writable mappings have to be gone *before* the check:
+  `--detach=strict` does this anyway, with `--lease=protect` the host removes them at `detach-checked` already. With
+  `--detach=keep` alone a faulty writer can still change checked data, as well as published data.
+- **Time.** Many lists can refer to the same elements, then visiting all of them takes a time which is quadratic (or worse) in
+  the size of the block. So the data must not overlap, which is enforced by a budget: all lists and strings together
+  can't be larger than the block. In `make bench` it makes no measurable difference whether the host or the reader checks
+  a message. The host saves time once there are several receivers, or a component forwards the data.
+- **Without a check.** `is-checked` is false if the writer used `detach`, or if the host doesn't check
+  (`--check=off`). Then the generated code of the reader does it, after attaching the lease. The rules are the same for Rust, C++, C
+  and the host, tests compare their verdicts on damaged blocks.
+
+[`examples/checked`](examples/checked/src/main.rs) plays a faulty producer (`make run-checked`). Natively the library which
+implements the exchange does the same, but everything is part of one process there: this only finds mistakes.
 
 ## Ownership transfer in detail
 

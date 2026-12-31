@@ -53,6 +53,11 @@ pub struct Storage {
     released: tokio::sync::Notify,
     /// all partitions and leases, to find the leases to withdraw
     blocks: std::sync::Mutex<Vec<std::sync::Weak<MyMemoryInner>>>,
+    /// Ranges with checked contents (start, size, type), these don't overlap: before the next
+    /// check somebody has to attach the range for writing, which removes the previous result.
+    checked: std::sync::Mutex<Vec<(u64, u32, Vec<u8>)>>,
+    /// The whole file, mapped by the host for its checks when needed: address and size
+    view: std::sync::OnceLock<(usize, usize)>,
 }
 
 impl Storage {
@@ -70,7 +75,39 @@ impl Storage {
             locks: Default::default(),
             released: Default::default(),
             blocks: Default::default(),
+            checked: Default::default(),
+            view: Default::default(),
         }
+    }
+
+    /// Are these bytes a valid value? The result is remembered. The caller makes sure that
+    /// nobody writes to them.
+    fn check(&self, start: u64, size: u32, schema: Vec<u8>) -> wasmtime::Result<bool> {
+        let parsed = flat::schema::Schema::parse(&schema)
+            .ok_or_else(|| wasmtime::Error::msg("invalid description of a type"))?;
+        let (address, len) = *self.view.get_or_init(|| {
+            let len = unsafe { libc::lseek64(self.file, 0, libc::SEEK_END) } as usize;
+            let address = unsafe {
+                let null = std::ptr::null_mut();
+                libc::mmap64(null, len, libc::PROT_READ, libc::MAP_SHARED, self.file, 0)
+            };
+            assert_ne!(address, libc::MAP_FAILED);
+            (address as usize, len)
+        });
+        assert!(start + size as u64 <= len as u64);
+        // Safety: inside of the mapping, which lives as long as `self`. No guest runs meanwhile.
+        let contents = unsafe {
+            std::slice::from_raw_parts((address as *const u8).add(start as usize), size as usize)
+        };
+        let valid = parsed.check(contents);
+        if valid {
+            self.checked.lock().unwrap().push((start, size, schema));
+        }
+        Ok(valid)
+    }
+
+    fn is_checked(&self, start: u64, size: u32, schema: &[u8]) -> bool {
+        (self.checked.lock().unwrap().iter()).any(|c| c.0 == start && c.1 == size && c.2 == schema)
     }
 
     /// `None` if a part of the range is locked in a conflicting way
@@ -79,6 +116,9 @@ impl Storage {
         let mut locks = self.locks.lock().unwrap();
         if (locks.ranges.iter()).any(|l| l.start < end && start < l.end && (write || l.write)) {
             return None;
+        }
+        if write {
+            (self.checked.lock().unwrap()).retain(|c| c.0 >= end || start >= c.0 + c.1 as u64);
         }
         let id = locks.next_id;
         locks.next_id += 1;
@@ -114,6 +154,9 @@ impl Storage {
 impl Drop for Storage {
     fn drop(&mut self) {
         unsafe { libc::close(self.file) };
+        if let Some((address, len)) = self.view.get() {
+            unsafe { libc::munmap(*address as *mut _, *len) };
+        }
     }
 }
 
@@ -554,6 +597,8 @@ struct Buffers {
     read_limit: Option<usize>,
     /// an owner waiting for its block gets it back if the leases aren't attached
     withdraw_leases: bool,
+    /// `detach-checked` looks at the contents
+    check_contents: bool,
     uses: u64,
 }
 
@@ -569,6 +614,7 @@ impl HostState {
         protect_leases: bool,
         read_limit: Option<usize>,
         withdraw_leases: bool,
+        check_contents: bool,
     ) -> Self {
         let mut builder = WasiCtxBuilder::new();
         builder.inherit_stdio();
@@ -581,6 +627,7 @@ impl HostState {
                 protect_leases,
                 read_limit,
                 withdraw_leases,
+                check_contents,
                 uses: 0,
             },
         }
@@ -887,6 +934,45 @@ mod myshm {
         Ok(())
     }
 
+    fn detach_checked<T: WasiView + IoView + GetBuffers>(
+        mut ctx: StoreContextMut<'_, T>,
+        (objid, consumed, schema): (Resource<MyMemory>, u32, Vec<u8>),
+    ) -> wasmtime::Result<(Result<(), Error>,)> {
+        let view = ctx.data_mut();
+        let obj = view.table().get(&objid).unwrap().clone();
+        let Some(att) = obj.attached.lock().unwrap().pop() else {
+            return Ok((Err(Error::ReadOnly),));
+        };
+        let (inner, write) = (&obj.inner, att.write);
+        release(view.get_buffers(), inner, att, consumed);
+        if !write {
+            return Ok((Err(Error::ReadOnly),));
+        }
+        if !view.get_buffers().check_contents {
+            return Ok((Ok(()),));
+        }
+        let valid = inner.valid.load(Ordering::Relaxed);
+        // A mapping which `detach` has kept could change the contents after the check, `lease`
+        // would be too late to remove it
+        view.get_buffers().protect(&inner.storage, inner.offset, valid);
+        if inner.storage.check(inner.offset, valid, schema)? {
+            Ok((Ok(()),))
+        } else {
+            inner.valid.store(0, Ordering::Relaxed);
+            Ok((Err(Error::Invalid),))
+        }
+    }
+
+    fn is_checked<T: WasiView + IoView>(
+        mut ctx: StoreContextMut<'_, T>,
+        (objid, schema): (Resource<MyMemory>, Vec<u8>),
+    ) -> wasmtime::Result<(bool,)> {
+        let inner = &ctx.data_mut().table().get(&objid).unwrap().inner;
+        let valid = inner.valid.load(Ordering::Relaxed);
+        let checked = !inner.withdrawn() && inner.storage.is_checked(inner.offset, valid, &schema);
+        Ok((checked,))
+    }
+
     fn minimum_size<T: WasiView + IoView>(
         mut ctx: StoreContextMut<'_, T>,
         (objid,): (Resource<MyMemory>,),
@@ -1130,6 +1216,8 @@ mod myshm {
         shm.func_wrap("[constructor]memory-block", new::<T>)?;
         shm.func_wrap("[method]memory-block.attach", attach::<T>)?;
         shm.func_wrap("[method]memory-block.detach", detach::<T>)?;
+        shm.func_wrap("[method]memory-block.detach-checked", detach_checked::<T>)?;
+        shm.func_wrap("[method]memory-block.is-checked", is_checked::<T>)?;
         shm.func_wrap("[method]memory-block.minimum-size", minimum_size::<T>)?;
         shm.func_wrap("[method]memory-block.clone", mem_clone::<T>)?;
         shm.func_wrap("[method]memory-block.create-partition", create_partition::<T>)?;
@@ -1161,6 +1249,7 @@ fn main() -> anyhow::Result<()> {
         let mut protect_leases = false;
         let mut read_limit = None;
         let mut withdraw_leases = false;
+        let mut check_contents = true;
         for arg in std::env::args().skip(1) {
             match arg.as_str() {
                 "--detach=strict" => mode = DetachMode::Strict,
@@ -1169,6 +1258,8 @@ fn main() -> anyhow::Result<()> {
                 "--lease=trust" => protect_leases = false,
                 "--lease=protect" => protect_leases = true,
                 "--withdraw-leases" => withdraw_leases = true,
+                "--check=writer" => check_contents = true,
+                "--check=off" => check_contents = false,
                 option if option.starts_with("--read-limit=") => {
                     read_limit = Some(option["--read-limit=".len()..].parse()?)
                 }
@@ -1176,7 +1267,14 @@ fn main() -> anyhow::Result<()> {
                 _ => wasm_module_path = arg,
             }
         }
-        let mut store = Store::new(&engine, HostState::new(mode, protect_leases, read_limit, withdraw_leases));
+        let state = HostState::new(
+            mode,
+            protect_leases,
+            read_limit,
+            withdraw_leases,
+            check_contents,
+        );
+        let mut store = Store::new(&engine, state);
         let component = Component::from_file(&engine, &wasm_module_path)
             .map_err(|e| e.context(format!("loading {wasm_module_path}")))?;
 

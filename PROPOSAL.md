@@ -106,10 +106,11 @@ the core signatures would be
 
 The host checks the contents once, when a lease crosses a component boundary: offsets, alignment, discriminants, `bool`, `char` and
 UTF-8. As a lease can't change, the result stays true, and the host can remember it for the next hop. A `list<u8>` needs only
-one bounds check. As data can't overlap, the time is limited by the size of the block. *Not implemented in the host:* in the
-prototype the reader checks, in Rust at each access, in C and C++ once after attaching.
+one bounds check. As data can't overlap, the time is limited by the size of the block.
 
-This order matters: **first lease, then verify, then use.**
+This order matters: **first prevent changes, then verify, then use.** The prototype checks when the writer detaches the block,
+after removing its writable mappings. Its blocks have no type, so the writer passes a description, and the reader asks
+whether the block was checked as the type it expects.
 
 ## Security and isolation
 
@@ -171,7 +172,7 @@ several hops or readers, or with permanent mappings. That is why this should be 
 - **Tested:** blocks, leases, partitions and pub-sub on Wasmtime/Linux, and without isolation as native code. A `shared_memory` option of a
   [wit-bindgen fork](https://github.com/cpetig/wit-bindgen/tree/shared-memory) for Rust, C++ and C generates the signatures above, as handles of a
   host resource and not as a canonical option.
-- **Missing:** the canonical option itself, copying between different options, validation by the host, languages with a garbage collector.
+- **Missing:** the canonical option itself, copying between different options, languages with a garbage collector.
 
 ## Questions
 

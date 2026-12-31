@@ -9,6 +9,7 @@
 #define READINGS(name) app_flat_list_test_typed_analysis_reading_##name
 #define SUMMARY(name) app_flat_result_list_string_string_##name
 #define SAMPLES(name) app_flat_list_f32_##name
+#define EVENTS(name) app_flat_list_test_typed_analysis_event_##name
 typedef app_flat_test_typed_analysis_reading_t reading_t;
 typedef test_shm_exchange_own_memory_block_t buffer_t;
 typedef test_typed_analysis_own_accumulator_t accumulator_t;
@@ -106,21 +107,30 @@ static SAMPLES(block_t) publish_samples(buffer_t buffer, const float *data, size
   return result;
 }
 
-// Call the async function and wait for the result
-static void ramp(uint32_t count, float step, buffer_t buffer, test_typed_analysis_returned_t *returned) {
-  app_subtask_status_t status = test_typed_analysis_ramp(count, step, lend(buffer), returned);
+// Wait for an event of a subtask, or of the end of a future
+static uint32_t wait_for(uint32_t waitable) {
+  app_waitable_set_t set = app_waitable_set_new();
+  app_event_t event;
+  app_waitable_join(waitable, set);
+  app_waitable_set_wait(set, &event);
+  CHECK(event.waitable == waitable);
+  app_waitable_join(waitable, 0);
+  app_waitable_set_drop(set);
+  return event.code;
+}
+
+static void wait_for_result(app_subtask_status_t status) {
   if (APP_SUBTASK_STATE(status) != APP_SUBTASK_RETURNED) {
     app_subtask_t subtask = APP_SUBTASK_HANDLE(status);
-    app_waitable_set_t set = app_waitable_set_new();
-    app_event_t event;
-    app_waitable_join(subtask, set);
-    do {
-      app_waitable_set_wait(set, &event);
-    } while (event.code != APP_SUBTASK_RETURNED);
-    app_waitable_join(subtask, 0);
-    app_waitable_set_drop(set);
+    while (APP_SUBTASK_STATE(wait_for(subtask)) != APP_SUBTASK_RETURNED) {
+    }
     app_subtask_drop(subtask);
   }
+}
+
+// Call the async function and wait for the result
+static void ramp(uint32_t count, float step, buffer_t buffer, test_typed_analysis_returned_t *returned) {
+  wait_for_result(test_typed_analysis_ramp(count, step, lend(buffer), returned));
 }
 
 static SAMPLES(block_t) all_samples(accumulator_t accumulator, buffer_t buffer) {
@@ -141,6 +151,118 @@ static SAMPLES(block_t) latest_samples(accumulator_t accumulator, buffer_t buffe
 
 static void add(accumulator_t accumulator, SAMPLES(block_t) samples) {
   test_typed_analysis_method_accumulator_add(test_typed_analysis_borrow_accumulator(accumulator), SAMPLES(borrow)(samples));
+}
+
+// Prints one line for all events, and drops the block
+static void print_events(const char *what, buffer_t buffer, const test_typed_analysis_returned_t *returned) {
+  static const char *levels[] = { "info", "warning", "alarm" };
+  EVENTS(block_t) block;
+  app_shm_reader_t reader;
+  const EVENTS(t) *events;
+  OK(EVENTS(receive)(lend(buffer), returned, &block, NULL));
+  OK(EVENTS(read)(EVENTS(borrow)(block), &reader, &events));
+  printf("ok: %s ", what);
+  for (uint32_t i = 0; i < events->len; ++i) {
+    const app_flat_test_typed_analysis_event_t *event = &EVENTS(data)(events)[i];
+    if (i > 0) {
+      printf(", ");
+    }
+    // the reader has checked that `tag` and `f2` are valid
+    switch (event->tag) {
+      case APP_FLAT_TEST_TYPED_ANALYSIS_EVENT_CROSSING:
+        printf("%g at %u (%s)", (double) event->val.crossing.f1, (unsigned) event->val.crossing.f0,
+               levels[event->val.crossing.f2]);
+        break;
+      case APP_FLAT_TEST_TYPED_ANALYSIS_EVENT_QUIET:
+        printf("quiet (%d%d)",
+               (event->val.quiet & APP_FLAT_TEST_TYPED_ANALYSIS_CHECKS_RISING) != 0,
+               (event->val.quiet & APP_FLAT_TEST_TYPED_ANALYSIS_CHECKS_FALLING) != 0);
+        break;
+      case APP_FLAT_TEST_TYPED_ANALYSIS_EVENT_MESSAGE:
+        printf("%.*s", (int) event->val.message.len, app_flat_string_data(&event->val.message));
+        break;
+      default:
+        printf("end");
+    }
+  }
+  printf("\n");
+  app_shm_close(&reader);
+  EVENTS(drop)(block);
+}
+
+// Is the value used by the callee?
+static bool write_limit(test_typed_analysis_future_f32_writer_t writer, float limit) {
+  app_waitable_status_t status = test_typed_analysis_future_f32_write(writer, &limit);
+  if (status == APP_WAITABLE_STATUS_BLOCKED) {
+    status = wait_for(writer);
+  }
+  test_typed_analysis_future_f32_drop_writable(writer);
+  return APP_WAITABLE_STATE(status) == APP_WAITABLE_COMPLETED;
+}
+
+// Cancel a call which didn't return yet, `reader` is its argument
+static void cancel(app_subtask_status_t status, test_typed_analysis_future_f32_t reader) {
+  app_subtask_t subtask = APP_SUBTASK_HANDLE(status);
+  status = app_subtask_cancel(subtask);
+  CHECK(APP_SUBTASK_STATE(status) != APP_SUBTASK_RETURNED);
+  app_subtask_drop(subtask);
+  if (APP_SUBTASK_STATE(status) == APP_SUBTASK_STARTED_CANCELLED) {
+    // the callee never got its arguments
+    test_typed_analysis_future_f32_drop_readable(reader);
+  }
+}
+
+// calls which have to wait in the callee, while it uses the memory
+static void waiting(void) {
+  static const float data[] = { 1, 2, 5, 1, 3 };
+  const test_typed_analysis_checks_t rising = TEST_TYPED_ANALYSIS_CHECKS_RISING;
+  const test_typed_analysis_checks_t falling = TEST_TYPED_ANALYSIS_CHECKS_FALLING;
+  buffer_t storage = new_buffer(64), buffer = new_buffer(1024);
+  SAMPLES(block_t) samples = publish_samples(storage, data, 5);
+  test_typed_analysis_returned_t returned, unused;
+  test_typed_analysis_future_f32_writer_t writer, other_writer;
+
+  test_typed_analysis_future_f32_t reader = test_typed_analysis_future_f32_new(&writer);
+  app_subtask_status_t status = test_typed_analysis_watch(SAMPLES(borrow)(samples), reader, rising | falling, lend(buffer), &returned);
+  CHECK(APP_SUBTASK_STATE(status) != APP_SUBTASK_RETURNED);
+  CHECK(write_limit(writer, 2.5f));
+  wait_for_result(status);
+  print_events("waited for", buffer, &returned);
+
+  // give up, then all of the memory has to be available again
+  reader = test_typed_analysis_future_f32_new(&writer);
+  status = test_typed_analysis_watch(SAMPLES(borrow)(samples), reader, rising | falling, lend(buffer), &returned);
+  CHECK(APP_SUBTASK_STATE(status) != APP_SUBTASK_RETURNED);
+  cancel(status, reader);
+  CHECK(!write_limit(writer, 2.5f));
+  reader = test_typed_analysis_future_f32_new(&writer);
+  status = test_typed_analysis_watch(SAMPLES(borrow)(samples), reader, falling, lend(buffer), &returned);
+  CHECK(write_limit(writer, 9));
+  wait_for_result(status);
+  print_events("cancelled, then", buffer, &returned);
+
+  // the callee doesn't start yet: give up one of the calls, and finish the other one
+  test_typed_analysis_pause(true);
+  buffer_t other_buffer = new_buffer(1024);
+  test_typed_analysis_future_f32_t other_reader = test_typed_analysis_future_f32_new(&other_writer);
+  reader = test_typed_analysis_future_f32_new(&writer);
+  status = test_typed_analysis_watch(SAMPLES(borrow)(samples), reader, rising, lend(buffer), &returned);
+  CHECK(APP_SUBTASK_STATE(status) != APP_SUBTASK_RETURNED);
+  app_subtask_status_t other = test_typed_analysis_watch(SAMPLES(borrow)(samples), other_reader, rising | falling, lend(other_buffer), &unused);
+  CHECK(APP_SUBTASK_STATE(other) != APP_SUBTASK_RETURNED);
+  cancel(other, other_reader);
+  CHECK(!write_limit(other_writer, 0));
+  test_typed_analysis_pause(false);
+  CHECK(write_limit(writer, 3));
+  wait_for_result(status);
+  print_events("delayed, then", buffer, &returned);
+  CHECK(available(other_buffer));
+
+  SAMPLES(drop)(samples);
+  CHECK(available(storage) && available(buffer));
+  test_shm_exchange_memory_block_drop_own(other_buffer);
+  test_shm_exchange_memory_block_drop_own(buffer);
+  test_shm_exchange_memory_block_drop_own(storage);
 }
 
 int main(void) {
@@ -253,6 +375,8 @@ int main(void) {
     app_shm_close(&reader);
   }
   puts("ok: async function returned 20000 samples");
+
+  waiting();
 
   // methods, and passing a result on as an argument without touching it
   accumulator_t accumulator = test_typed_analysis_constructor_accumulator();

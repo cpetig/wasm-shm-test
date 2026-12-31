@@ -60,6 +60,7 @@ fails() {
 ALL=("$STRICT" "$KEEP" "$ALTERNATE" "$KEEP $PROTECT" "$ALTERNATE $PROTECT" "--read-limit=4")
 SAFE=("$STRICT" "$STRICT $PROTECT" "$KEEP $PROTECT" "$ALTERNATE $PROTECT")
 WITHDRAW="--read-limit=4 --withdraw-leases"
+UNCHECKED="--check=off"
 LIMIT="--read-limit=2 --withdraw-leases"
 CHANGED="published data has changed"
 USED_UP="message 3: the subscriber used up the pool"
@@ -67,11 +68,15 @@ USED_UP="message 3: the subscriber used up the pool"
     passes minimal $EX/minimal.wasm "${ALL[@]}" "$WITHDRAW" &
     passes pub-sub pub-sub/target/wasm32-wasip3/debug/combined.wasm "${ALL[@]}" "$WITHDRAW" &
     passes complex $EX/complex.wasm "${ALL[@]}" "$WITHDRAW" &
-    passes typed $EX/typed.wasm "${ALL[@]}" "$WITHDRAW" &
+    # without `--check` the readers check the contents, as they do for unchecked data
+    passes typed $EX/typed.wasm "${ALL[@]}" "$WITHDRAW" "$UNCHECKED" &
     # these two check that the owner waits for all leases
     passes partition $EX/partition.wasm "${ALL[@]}" &
     passes pool $EX/pool-composed.wasm "${ALL[@]}" &
     fails pool-withdraw $EX/pool-composed.wasm "--withdraw-leases" "allocated a buffer which is still in use" &
+    # a producer of invalid data
+    passes checked $EX/checked.wasm "${SAFE[@]}" &
+    fails checked-keep $EX/checked.wasm "$KEEP" "unreachable" &
     # a producer which writes to published data
     passes boundary $EX/boundary.wasm "${SAFE[@]}" &
     fails boundary-keep $EX/boundary.wasm "$KEEP" "$CHANGED" &
@@ -91,7 +96,7 @@ USED_UP="message 3: the subscriber used up the pool"
     wait
     # C and C++, <caller>-<callee>: the same output as in Rust
     for pair in rust-c rust-cpp c-rust c-c c-cpp cpp-rust cpp-c cpp-cpp; do
-        passes typed-$pair $EX/typed-$pair.wasm "${ALL[@]}" "$WITHDRAW" &
+        passes typed-$pair $EX/typed-$pair.wasm "${ALL[@]}" "$WITHDRAW" "$UNCHECKED" &
     done
     wait
     for pair in rust-c rust-cpp c-rust c-c c-cpp cpp-rust cpp-c cpp-cpp; do
@@ -108,4 +113,4 @@ passed=$(grep -c '^ok' "$OUT/result")
 failed=$(grep -c '^FAILED' "$OUT/result")
 echo "$passed passed, $failed failed"
 # also notice a check which didn't report anything
-[ "$failed" = 0 ] && [ "$passed" = 120 ]
+[ "$failed" = 0 ] && [ "$passed" = 134 ]

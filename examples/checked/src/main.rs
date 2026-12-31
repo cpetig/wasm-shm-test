@@ -1,0 +1,122 @@
+//! The host checks the contents of a block when the writer detaches it (`detach-checked`), so a
+//! faulty producer can't publish invalid data, and the receiver doesn't have to check it again.
+//! Runs on wasm (`make run-checked`) and natively (`make run-native`).
+use flat::{Assign, Checker, Fill, Flat};
+use wasm_shm::{Address, AttachOptions, Block, Buffer, CallError, Error, MemoryArea, MemoryBlock};
+
+const PAGE: u32 = 4096;
+type Text = flat::String<u32>;
+type Texts = flat::Vec<Text, u32>;
+
+fn schema<T: Flat>() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    T::schema(&mut bytes);
+    bytes
+}
+
+fn attach(block: &MemoryBlock, options: AttachOptions) -> *mut u8 {
+    block.attach(options).unwrap().addr.take_handle() as *mut u8
+}
+
+/// a string of 4 bytes, returns the address of its text, which must not be used any more
+fn produce(block: &MemoryBlock, offset: u32, text: &[u8; 4]) -> (*mut u8, Result<(), Error>) {
+    let addr = attach(block, AttachOptions::WRITE);
+    for (i, word) in [offset, 4].into_iter().enumerate() {
+        unsafe { addr.cast::<u32>().add(i).write_volatile(word) };
+    }
+    unsafe { addr.add(8).cast::<[u8; 4]>().write_volatile(*text) };
+    let stale = addr.wrapping_add(8);
+    (stale, block.detach_checked(12, &schema::<Text>()))
+}
+
+fn main() {
+    let size = MemoryBlock::optimum_size(4, 2 * PAGE);
+    if size > 0 {
+        let area = vec![0u8; size as usize].leak();
+        let addr = unsafe { Address::from_handle(area.as_mut_ptr() as usize as _) };
+        MemoryBlock::add_storage(MemoryArea { addr, size }).unwrap();
+    }
+
+    // the typed interface of Rust, C++ and C does this automatically
+    let mut buffer = Buffer::new(PAGE);
+    let block: Block<Texts> = buffer
+        .fill(|mut w: flat::Creator<'_, Texts>| {
+            w.allocate(2)?;
+            w.push(|w| w.set("checked"))?;
+            w.push(|w| w.set("once"))?;
+            w.finish()
+        })
+        .unwrap();
+    let lease = block.as_memory_block();
+    assert!(lease.is_checked(&schema::<Texts>()));
+    assert!(lease.clone().is_checked(&schema::<Texts>()));
+    assert!(lease.lease().unwrap().is_checked(&schema::<Texts>()));
+    assert!(!lease.is_checked(&schema::<Text>()));
+    println!("ok: the host knows that this is a list of strings, also when it is forwarded");
+
+    // a faulty producer
+    let block = MemoryBlock::new(PAGE);
+    let (_, valid) = produce(&block, 8, b"good");
+    valid.unwrap();
+    assert!(block.is_checked(&schema::<Text>()));
+    for (what, offset, text) in [
+        ("outside of the block", 9, b"good"),
+        ("overlapping the string itself", 4, b"good"),
+        ("not UTF-8", 8, b"\xff\xff\xff\xff"),
+    ] {
+        let (_, result) = produce(&block, offset, text);
+        assert!(matches!(result, Err(Error::Invalid)), "{what}");
+        assert!(matches!(block.lease(), Err(Error::Empty)), "{what}");
+        assert!(!block.is_checked(&schema::<Text>()), "{what}");
+        println!("ok: can't publish a string {what}");
+    }
+
+    // a producer which doesn't ask for a check: the receiver has to do it
+    let addr = attach(&block, AttachOptions::WRITE);
+    unsafe { addr.cast::<[u32; 2]>().write_volatile([100_000, 4]) };
+    block.detach(8);
+    let lease = block.lease().unwrap();
+    assert!(!lease.is_checked(&schema::<Text>()));
+    let received = Block::<Text>::from_memory_block(lease);
+    assert!(matches!(received.read(|_| ()), Err(CallError::Invalid)));
+    drop(received);
+    println!("ok: the receiver checks unchecked data");
+
+    // only a writer can ask for it
+    produce(&block, 8, b"good").1.unwrap();
+    attach(&block, AttachOptions::empty());
+    let result = block.detach_checked(0, &schema::<Text>());
+    assert!(matches!(result, Err(Error::ReadOnly)));
+    assert!(block.is_checked(&schema::<Text>()));
+    println!("ok: reading doesn't change the result");
+
+    // writing to a part of the block makes it unknown again
+    let part = |start| block.create_partition(start, 8, AttachOptions::WRITE).unwrap();
+    let (behind, inside) = (part(16), part(8));
+    attach(&behind, AttachOptions::WRITE);
+    behind.detach(8);
+    assert!(block.is_checked(&schema::<Text>()));
+    attach(&inside, AttachOptions::WRITE);
+    inside.detach(8);
+    assert!(!block.is_checked(&schema::<Text>()));
+    drop((behind, inside));
+    println!("ok: writing through a partition invalidates the result");
+
+    // Natively everything is part of the same process, so only correct code can be trusted.
+    // In wasm this needs `--detach=strict` or `--lease=protect`.
+    if cfg!(target_arch = "wasm32") {
+        let (stale, valid) = produce(&block, 8, b"good");
+        valid.unwrap();
+        // between the check and publishing
+        unsafe { stale.write_volatile(0xff) };
+        let lease = block.lease().unwrap();
+        unsafe { stale.write_volatile(0xff) };
+        assert!(lease.is_checked(&schema::<Text>()));
+        let data = attach(&lease, AttachOptions::empty());
+        let contents = unsafe { std::slice::from_raw_parts(data, 12) };
+        assert!(Checker::check::<Text>(contents).is_ok(), "checked data has changed");
+        lease.detach(0);
+    }
+    println!("ok: checked data can't change any more");
+    println!("checked example passed");
+}

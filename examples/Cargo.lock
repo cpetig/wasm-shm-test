@@ -38,6 +38,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "checked"
+version = "0.1.0"
+dependencies = [
+ "flat",
+ "mini-bindgen",
+ "symmetric-link-search",
+ "wasm-shm",
+]
+
+[[package]]
 name = "consumer"
 version = "0.1.0"
 dependencies = [
@@ -315,6 +325,7 @@ dependencies = [
 name = "pub-sub"
 version = "0.1.0"
 dependencies = [
+ "flat",
  "futures",
  "mini-bindgen",
  "symmetric-link-search",
@@ -464,6 +475,7 @@ dependencies = [
 name = "typed-main"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "mini-bindgen",
  "symmetric-link-search",
  "typed-filter",

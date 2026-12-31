@@ -1,9 +1,12 @@
 //! Reads its arguments and creates its results in shared memory
-use exports::test::typed::analysis::{Guest, GuestAccumulator};
-use flat_types::test_typed_analysis::{Reading, ReadingView};
+use exports::test::typed::analysis::{Checks, Guest, GuestAccumulator};
+use flat_types::test_typed_analysis::{
+    self as types, Event, EventCreator, Level, Reading, ReadingView,
+};
 use std::cell::RefCell;
 use wasm_shm::flat::{self, Assign, Fill, View};
 use wasm_shm::{Block, CallError, Input, Output, Reply};
+use wit_bindgen::FutureReader;
 
 wit_bindgen::generate!({
     path: "../wit",
@@ -84,6 +87,67 @@ impl Guest for Filter {
                     *sample = i as f32 * step;
                 }
             })
+        })
+    }
+
+    fn pause(active: bool) {
+        if active {
+            wit_bindgen::backpressure_inc();
+        } else {
+            wit_bindgen::backpressure_dec();
+        }
+    }
+
+    async fn watch(
+        samples: Input<'_, List<f32>>,
+        limit: FutureReader<f32>,
+        checks: Checks,
+        result: Output<'_, List<Event>>,
+    ) -> Result<Reply<List<Event>>, CallError> {
+        // already accessible while this waits
+        let values = samples.try_view()?.as_slice().expect("aligned");
+        let limit = limit.await;
+        let crossings: Vec<(u32, f32, Level)> = (1u32..)
+            .zip(values.windows(2))
+            .filter_map(|(i, pair)| match (pair[0] >= limit, pair[1] >= limit) {
+                (false, true) if checks.contains(Checks::RISING) => {
+                    let alarm = pair[1] >= 2.0 * limit;
+                    let level = if alarm { Level::Alarm } else { Level::Warning };
+                    Some((i, pair[1], level))
+                }
+                (true, false) if checks.contains(Checks::FALLING) => {
+                    Some((i, pair[1], Level::Info))
+                }
+                _ => None,
+            })
+            .collect();
+        let message = format!("{} samples", values.len());
+        result.fill(|mut w| {
+            w.allocate(crossings.len().max(1) + 2)?;
+            for (position, value, level) in crossings.iter() {
+                w.push(|w| {
+                    w.set_crossing(|mut w| {
+                        w.set_0(|w| w.set(*position))?;
+                        w.set_1(|w| w.set(*value))?;
+                        w.set_2(|w| w.set(*level))?;
+                        w.finish()
+                    })
+                })?;
+            }
+            if crossings.is_empty() {
+                // the type inside of shared memory differs from the one of the parameter
+                let mut flat = types::Checks::empty();
+                if checks.contains(Checks::RISING) {
+                    flat = flat | types::Checks::RISING;
+                }
+                if checks.contains(Checks::FALLING) {
+                    flat = flat | types::Checks::FALLING;
+                }
+                w.push(|w| w.set_quiet(|w| w.set(flat)))?;
+            }
+            w.push(|w| w.set_message(|w| w.set(&message)))?;
+            w.push(|w| w.set_end())?;
+            w.finish()
         })
     }
 }

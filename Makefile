@@ -12,9 +12,9 @@ EX := examples/target/wasm32-wasip3/debug
 EXR := examples/target/wasm32-wasip3/release
 NATIVE := --no-default-features -F symmetric
 
-.PHONY: all runtime minimal pub-sub complex partition boundary pool limit typed typed-c run-minimal run-pub-sub run-complex run-partition run-boundary run-pool run-limit run-typed run-typed-c bench native run-native test test-wasm test-native test-typed-native clean
+.PHONY: all runtime minimal pub-sub complex partition checked boundary pool limit typed typed-c run-minimal run-pub-sub run-complex run-partition run-checked run-boundary run-pool run-limit run-typed run-typed-c bench native run-native test test-wasm test-native test-typed-native clean
 
-all: runtime minimal pub-sub complex partition boundary pool limit typed
+all: runtime minimal pub-sub complex partition checked boundary pool limit typed
 
 runtime:
 	cd runtime && cargo build
@@ -32,6 +32,10 @@ complex: pub-sub
 # the unused pub-sub import of wasm-shm is dropped by the linker, no composition needed
 partition:
 	cd examples && cargo build --target wasm32-wasip3 -p partition
+
+# a faulty producer can't publish invalid data, the host checks it
+checked:
+	cd examples && cargo build --target wasm32-wasip3 -p checked
 
 # a faulty producer tries to change published data
 boundary:
@@ -70,6 +74,10 @@ run-complex: runtime complex
 run-partition: runtime partition
 	$(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/partition.wasm
 
+run-checked: runtime checked
+	$(RUNTIME) --detach=strict $(EX)/checked.wasm
+	$(RUNTIME) --detach=keep --lease=protect $(EX)/checked.wasm
+
 run-boundary: runtime boundary
 	$(RUNTIME) --detach=strict $(EX)/boundary.wasm
 	$(RUNTIME) --detach=keep --lease=protect $(EX)/boundary.wasm
@@ -100,12 +108,13 @@ bench:
 # native build option: shared libraries using the symmetric ABI, no wasm runtime involved
 native:
 	cd pub-sub && cargo build --target-dir target/native --workspace $(NATIVE)
-	cd examples && cargo build --target-dir target/native -p starter -p partition -p pool -p typed-filter -p typed-main $(NATIVE)
+	cd examples && cargo build --target-dir target/native -p starter -p partition -p checked -p pool -p typed-filter -p typed-main $(NATIVE)
 
 run-native:
 	cd pub-sub && cargo run --target-dir target/native -p subscriber $(NATIVE)
 	cd examples && cargo run --target-dir target/native -p starter $(NATIVE)
 	cd examples && cargo run --target-dir target/native -p partition $(NATIVE)
+	cd examples && cargo run --target-dir target/native -p checked $(NATIVE)
 	cd examples && cargo run --target-dir target/native -p pool $(NATIVE)
 	cd examples && cargo run --target-dir target/native -p typed-main $(NATIVE)
 

@@ -43,6 +43,8 @@ interface exchange {
         // lease: there are no valid bytes to publish,
         // attach, read and others: the host has withdrawn this lease (see released)
         empty,
+        // detach-checked: the contents are not a valid value of this type
+        invalid,
     }
     record block-layout {
         size: bytes,
@@ -80,6 +82,22 @@ interface exchange {
         // The host might leave the memory accessible, but using it after
         // detach is an error.
         detach: func(consumed: bytes);
+
+        // `detach` after writing, and the host checks that the contents are a
+        // valid value of this type: relative offsets (bounds, alignment and no
+        // overlap), discriminants, flags, bool, char and UTF-8.
+        // The host remembers a successful check until somebody attaches a
+        // part of these bytes for writing. After an error the block is detached as
+        // well, but without any valid bytes, so there is nothing to publish.
+        // - `invalid`: the contents are wrong
+        // - `read-only`: it wasn't attached for writing, nothing got checked
+        // The type is described as in the module `schema` of flat-types-rust, it
+        // is a bug (trap) to pass anything else.
+        detach-checked: func(consumed: bytes, schema: list<u8>) -> result<_, error>;
+        // Did the host check that the valid bytes are a value of exactly this
+        // type? This includes leases of a checked block. Otherwise (e.g. the host doesn't
+        // check at all) the reader has to do this before it relies on it.
+        is-checked: func(schema: list<u8>) -> bool;
 
         // pre-allocate position inside linear memory:
         // get recommended allocation size for this object

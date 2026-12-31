@@ -10,6 +10,9 @@
 namespace flat = wit::flat;
 // not the struct for copying, which has the same name
 using FlatReading = flat_types::test_typed_analysis::Reading;
+using FlatEvent = flat_types::test_typed_analysis::Event;
+using FlatChecks = flat_types::test_typed_analysis::Checks;
+using FlatLevel = flat_types::test_typed_analysis::Level;
 using namespace test::shm::exchange;
 using namespace test::typed::analysis;
 using Kind = CallError::Kind;
@@ -65,6 +68,91 @@ static size_t memory_pages() {
 #else
   return 0;
 #endif
+}
+
+/// one line for all events
+static std::string describe(const Block<flat::List<FlatEvent>> &block) {
+  auto events = ok(block.Read());
+  std::string result;
+  for (const FlatEvent &event : *events) {
+    char text[64] = "end";
+    if (auto *crossing = event.get_crossing()) {
+      const auto &[position, value, level] = *crossing;
+      const char *name = level == FlatLevel::kInfo      ? "info"
+                         : level == FlatLevel::kWarning ? "warning"
+                                                        : "alarm";
+      std::snprintf(text, sizeof(text), "%g at %u (%s)", static_cast<double>(value),
+                    static_cast<unsigned>(position), name);
+    } else if (auto *checks = event.get_quiet()) {
+      std::snprintf(text, sizeof(text), "quiet (%d%d)",
+                    (*checks & FlatChecks::kRising) == FlatChecks::kRising,
+                    (*checks & FlatChecks::kFalling) == FlatChecks::kFalling);
+    } else if (auto *message = event.get_message()) {
+      std::snprintf(text, sizeof(text), "%.*s", static_cast<int>(message->size()),
+                    message->view().data());
+    } else {
+      CHECK(event.which() == FlatEvent::Case::kEnd);
+    }
+    result.append(result.empty() ? "" : ", ").append(text);
+  }
+  return result;
+}
+
+/// calls which have to wait in the callee, while it uses the memory
+static wit::Task<void> waiting() {
+  Buffer storage(64), buffer(1024);
+  {
+    auto samples = ok(storage.Fill<flat::List<float>>([](flat::Writer &w, auto &list) {
+      return w.Copy(list, std::vector<float>{1, 2, 5, 1, 3});
+    }));
+    const Checks both = Checks::kRising | Checks::kFalling;
+    {
+      auto [limit, reader] = wit::future_new<float>();
+      auto call = Watch(samples, std::move(reader), both, buffer);
+      CHECK(!call.done());
+      CHECK(co_await limit.write(2.5f));
+      auto result = ok(co_await call);
+      std::printf("ok: waited for %s\n", describe(result).c_str());
+    }
+
+    // give up, then all of the memory has to be available again
+    {
+      auto [limit, reader] = wit::future_new<float>();
+      {
+        auto call = Watch(samples, std::move(reader), both, buffer);
+        CHECK(!call.done());
+      }
+      CHECK(!co_await limit.write(2.5f));
+    }
+    {
+      auto [limit, reader] = wit::future_new<float>();
+      auto written = limit.write(9.0f);
+      auto result = ok(co_await Watch(samples, std::move(reader), Checks::kFalling, buffer));
+      CHECK(co_await written);
+      std::printf("ok: cancelled, then %s\n", describe(result).c_str());
+    }
+
+    // the callee doesn't start yet: give up one of the calls, and finish the other one
+    {
+      Pause(true);
+      Buffer other_buffer(1024);
+      auto [other_limit, other_reader] = wit::future_new<float>();
+      auto [limit, reader] = wit::future_new<float>();
+      auto call = Watch(samples, std::move(reader), Checks::kRising, buffer);
+      CHECK(!call.done());
+      {
+        auto other = Watch(samples, std::move(other_reader), both, other_buffer);
+        CHECK(!other.done());
+      }
+      CHECK(!co_await other_limit.write(0));
+      Pause(false);
+      CHECK(co_await limit.write(3.0f));
+      auto result = ok(co_await call);
+      std::printf("ok: delayed, then %s\n", describe(result).c_str());
+      CHECK(available(other_buffer));
+    }
+  }
+  CHECK(available(storage) && available(buffer));
 }
 
 int main() {
@@ -148,6 +236,8 @@ int main() {
     CHECK(samples->size() == 20000 && (*samples)[19999] == 9999.5f);
   }
   std::puts("ok: async function returned 20000 samples");
+
+  waiting().get();
 
   // methods, and passing a result on as an argument without touching it
   Buffer total(200000);

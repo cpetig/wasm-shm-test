@@ -9,7 +9,7 @@
 //! reading: the contents can't change while a `Block` exists, and the owner can write to the
 //! buffer again once all of them are dropped.
 use crate::{Address, AttachOptions, Error, MemoryArea, MemoryBlock, Returned};
-use flat::{Creator, View};
+use flat::{Checker, Creator, Flat, View};
 use std::cell::OnceCell;
 use std::marker::PhantomData;
 
@@ -21,6 +21,8 @@ pub enum CallError {
     Attach(Error),
     /// the value couldn't be written
     Flat(flat::Error),
+    /// the contents of the block are not a valid value of this type
+    Invalid,
     /// the buffer is too small for the result and the callee didn't provide a larger one,
     /// this size would be sufficient
     Overflow(u32),
@@ -28,7 +30,10 @@ pub enum CallError {
 
 impl From<Error> for CallError {
     fn from(value: Error) -> Self {
-        CallError::Attach(value)
+        match value {
+            Error::Invalid => CallError::Invalid,
+            other => CallError::Attach(other),
+        }
     }
 }
 
@@ -43,6 +48,7 @@ impl std::fmt::Display for CallError {
         match self {
             CallError::Attach(e) => write!(f, "accessing shared memory failed: {}", e.message()),
             CallError::Flat(e) => write!(f, "writing to shared memory failed: {e:?}"),
+            CallError::Invalid => write!(f, "invalid data in shared memory"),
             CallError::Overflow(size) => write!(f, "the result needs a buffer of {size} bytes"),
         }
     }
@@ -95,6 +101,18 @@ enum Contents<'a> {
     Copied(Vec<u64>, usize),
 }
 
+impl Contents<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Contents::Attached(data) => data,
+            // Safety: initialized, and `u8` has no alignment
+            Contents::Copied(data, size) => unsafe {
+                std::slice::from_raw_parts(data.as_ptr().cast(), *size)
+            },
+        }
+    }
+}
+
 /// Read access to a block containing a `T`: either attached (until dropped) or a copy
 pub struct ReadGuard<'a, T: Copy> {
     block: &'a MemoryBlock,
@@ -102,8 +120,9 @@ pub struct ReadGuard<'a, T: Copy> {
     phantom: PhantomData<T>,
 }
 
-impl<'a, T: Copy> ReadGuard<'a, T> {
-    pub fn new(block: &'a MemoryBlock) -> Result<Self, Error> {
+impl<'a, T: Flat> ReadGuard<'a, T> {
+    /// Get access and make sure that the contents are valid, so that looking at them can't fail afterwards
+    pub fn new(block: &'a MemoryBlock) -> Result<Self, CallError> {
         let layout = block.layout();
         // a copy of a less aligned partition would have a different alignment
         let contents = if layout.prefer_attach || layout.alignment < 8 {
@@ -115,11 +134,19 @@ impl<'a, T: Copy> ReadGuard<'a, T> {
         } else {
             Self::copy(block, layout.valid)?
         };
-        Ok(Self {
+        let guard = Self {
             block,
             contents,
             phantom: PhantomData,
-        })
+        };
+        // perhaps the host did this already, see `write`
+        if block.is_checked(&schema::<T>()) {
+            return Ok(guard);
+        }
+        match Checker::check::<T>(guard.contents.bytes()) {
+            Ok(_) => Ok(guard),
+            Err(_) => Err(CallError::Invalid),
+        }
     }
 
     fn copy(block: &MemoryBlock, size: u32) -> Result<Contents<'a>, Error> {
@@ -141,13 +168,7 @@ impl<'a, T: Copy> ReadGuard<'a, T> {
     }
 
     pub fn view(&self) -> View<'_, T> {
-        View::new(match &self.contents {
-            Contents::Attached(data) => data,
-            // Safety: initialized, and `u8` has no alignment
-            Contents::Copied(data, size) => unsafe {
-                std::slice::from_raw_parts(data.as_ptr().cast(), *size)
-            },
-        })
+        View::new(self.contents.bytes())
     }
 }
 
@@ -160,32 +181,41 @@ impl<T: Copy> Drop for ReadGuard<'_, T> {
     }
 }
 
-/// detaches on drop
+/// The description of a type for the host
+fn schema<T: Flat>() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    T::schema(&mut bytes);
+    bytes
+}
+
+/// detaches on drop, without any valid contents
 struct WriteGuard<'a> {
     block: &'a MemoryBlock,
     addr: *mut u8,
     size: usize,
-    valid: u32,
+}
+
+impl WriteGuard<'_> {
+    /// The host checks the contents, so that the readers don't have to
+    fn finish<T: Flat>(self, valid: u32) -> Result<(), Error> {
+        let block = std::mem::ManuallyDrop::new(self).block;
+        block.detach_checked(valid, &schema::<T>())
+    }
 }
 
 impl Drop for WriteGuard<'_> {
     fn drop(&mut self) {
-        self.block.detach(self.valid);
+        self.block.detach(0);
     }
 }
 
 /// Write a value to the start of the block, `detach` remembers its size
-fn write<T: Copy, F>(block: &MemoryBlock, f: F) -> Result<(), CallError>
+fn write<T: Flat, F>(block: &MemoryBlock, f: F) -> Result<(), CallError>
 where
     F: for<'a> FnOnce(Creator<'a, T>) -> Result<View<'a, T>, flat::Error>,
 {
     let (addr, size) = attach(block, AttachOptions::WRITE | AttachOptions::SHARED)?;
-    let mut guard = WriteGuard {
-        block,
-        addr,
-        size,
-        valid: 0,
-    };
+    let guard = WriteGuard { block, addr, size };
     // Safety: the host mapped this area exclusively for us until we detach
     let view = f(Creator::new(unsafe {
         std::slice::from_raw_parts_mut(guard.addr, guard.size)
@@ -194,8 +224,8 @@ where
     if view.as_ptr() != guard.addr.cast_const() || view.len() > guard.size {
         return Err(flat::Error::InvalidValue.into());
     }
-    guard.valid = view.len() as u32;
-    Ok(())
+    let valid = view.len() as u32;
+    Ok(guard.finish::<T>(valid)?)
 }
 
 /// Shared memory to write to
@@ -209,7 +239,7 @@ impl Buffer {
 
     /// Write a value in place and publish it. This buffer can be used again as soon as the
     /// result (and all of its clones) is dropped, until then the error is `Error::Busy`.
-    pub fn fill<T: Copy, F>(&mut self, f: F) -> Result<Block<T>, CallError>
+    pub fn fill<T: Flat, F>(&mut self, f: F) -> Result<Block<T>, CallError>
     where
         F: for<'a> FnOnce(Creator<'a, T>) -> Result<View<'a, T>, flat::Error>,
     {
@@ -255,8 +285,7 @@ pub struct Block<T: Copy> {
 }
 
 impl<T: Copy> Block<T> {
-    /// The contents aren't checked here: accessing something else than a valid `T` panics or
-    /// returns wrong values, but doesn't touch memory outside of the block.
+    /// The contents are checked by [`Block::read`]
     pub fn from_memory_block(block: MemoryBlock) -> Self {
         Self {
             block,
@@ -264,8 +293,11 @@ impl<T: Copy> Block<T> {
         }
     }
 
-    /// Look at the contents in place
-    pub fn read<R>(&self, f: impl FnOnce(View<'_, T>) -> R) -> Result<R, CallError> {
+    /// Look at the contents in place, after checking them
+    pub fn read<R>(&self, f: impl FnOnce(View<'_, T>) -> R) -> Result<R, CallError>
+    where
+        T: Flat,
+    {
         let guard = ReadGuard::new(&self.block)?;
         Ok(f(guard.view()))
     }
@@ -307,10 +339,29 @@ impl<'a, T: Copy> Input<'a, T> {
         }
     }
 
-    /// Look at the contents, panics if the host can't provide access
-    pub fn view(&self) -> View<'_, T> {
-        let access = || ReadGuard::new(self.block).expect("access to the shared memory");
-        self.guard.get_or_init(access).view()
+    /// Look at the contents, panics if [`Input::try_view`] fails. As with the canonical ABI, it is a
+    /// bug of the caller to pass invalid data.
+    pub fn view(&self) -> View<'_, T>
+    where
+        T: Flat,
+    {
+        self.try_view().expect("valid argument in shared memory")
+    }
+
+    /// Look at the contents, after checking them. Fails if the host can't provide access, or if
+    /// the caller sent invalid data.
+    pub fn try_view(&self) -> Result<View<'_, T>, CallError>
+    where
+        T: Flat,
+    {
+        let guard = match self.guard.get() {
+            Some(guard) => guard,
+            None => {
+                let guard = ReadGuard::new(self.block)?;
+                self.guard.get_or_init(|| guard)
+            }
+        };
+        Ok(guard.view())
     }
 
     /// Keep the argument after the call, or pass it on, without copying the contents.
@@ -346,6 +397,7 @@ impl<'a, T: Copy> Output<'a, T> {
     /// with larger ones, so it should only write the value and do nothing else.
     pub fn fill<F>(self, mut f: F) -> Result<Reply<T>, CallError>
     where
+        T: Flat,
         F: for<'b> FnMut(Creator<'b, T>) -> Result<View<'b, T>, flat::Error>,
     {
         const TOO_SMALL: CallError = CallError::Flat(flat::Error::BufferTooSmall);

@@ -22,6 +22,26 @@ interface analysis {
     /// only the result needs shared memory
     ramp: async func(count: u32, step: f32) -> list<f32>;
 
+    enum level { info, warning, alarm }
+
+    flags checks { rising, falling }
+
+    variant event {
+        /// position, value and level
+        crossing(tuple<u32, f32, level>),
+        /// nothing found by these checks
+        quiet(checks),
+        message(string),
+        end,
+    }
+
+    /// Where do the samples cross the limit? This waits for the limit, so the memory of the
+    /// arguments and the result has to remain accessible.
+    watch: async func(samples: list<f32>, limit: future<f32>, checks: checks) -> list<event>;
+
+    /// Delay the start of async functions, their arguments are borrowed meanwhile
+    pause: func(active: bool);
+
     resource accumulator {
         constructor();
         add: func(samples: list<f32>);

@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 wasm-shm = { workspace = true }
 wit-bindgen = { workspace = true }
+futures = { workspace = true }
 # native build: links against the library of the callee
 typed-filter = { path = "../filter", optional = true, default-features = false, features = ["symmetric"] }
 

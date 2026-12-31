@@ -66,6 +66,8 @@ The interface in short (`test:shm/exchange`, see the comments in
 | `add-storage(area)` | donate a region of the caller's linear memory for future attachments |
 | `attach(options)` | map the block into that region: `write` is exclusive, otherwise shared read (`busy` on conflict) |
 | `detach(consumed)` | unmap; the byte count transfers ownership of the contents (see DESIGN.md) |
+| `detach-checked(consumed, schema)` | the same after writing, and the host checks that the contents are a valid value of this type |
+| `is-checked(schema)` | did the host check these contents as this type? Otherwise the reader has to |
 | `clone()` | another handle to the same block with the same rights, e.g. to broadcast data |
 | `create-partition(start, size, mode)` | hand out a sub-range as a block of its own, read-write or read-only (see below) |
 | `lease()` | publish the valid bytes: a read-only handle, nobody can write to them until it is dropped (see below) |
@@ -114,6 +116,7 @@ The examples build on each other:
 | 2 | [`pub-sub`](pub-sub) | a publisher/subscriber component built *on top of* the primitives: blocks travel over `stream<memory-block>` to several subscribers (zero copy fan-out) |
 | 3 | [`examples/complex`](examples/complex) | structured data: a `list<string>` built mostly in place with [flat data types](https://github.com/cpetig/flat-types-rust), read by two subscribers without any copy after construction |
 | 4 | [`examples/partition`](examples/partition/src/main.rs) | the partition and rights rules, one checked step at a time (overlap, read-only, `busy`, nesting, lifetime) |
+| 4a | [`examples/checked`](examples/checked/src/main.rs) | a faulty producer can't publish invalid data, the host checks it (`make run-checked`) |
 | 4b | [`examples/boundary`](examples/boundary/src/main.rs) | a faulty producer can't change data it has published, if the host protects leases (`make run-boundary`) |
 | 5 | [`examples/typed`](examples/typed) | ordinary WIT with lists, strings and records, passed in shared memory by [generated code](#generating-code-the-shared_memory-option) in Rust, C++ and C |
 | 6 | [`examples/pool`](examples/pool/src/main.rs) | a publisher recycling its buffers: leases, waiting for subscribers, forwarding existing data |
@@ -217,8 +220,8 @@ In C each type gets functions with its name as the prefix (`T_create`, `T_publis
 `T_fill`, `T_forward`), the generated header explains them. See [`examples/typed/cpp`](examples/typed/cpp) and
 [`examples/typed/c`](examples/typed/c), which do the same as the Rust example.
 
-- Reading checks the whole block once: offsets, alignment, discriminants, `bool`, `char` and UTF-8. Invalid data is an
-  error, afterwards the access doesn't need any checks. Rust checks at each access instead.
+- An `enum` and `flags` look as usual, a tuple has `Get<0>()` or structured bindings (`auto &[a, b]`) in C++ and the
+  fields `f0`, `f1` in C. A `variant` has `get_<case>()` and `emplace_<case>()` in C++, and `tag` and `val` in C.
 - C++ needs `std::expected` (C++23, or a replacement for C++20), and references passed to an async
   function have to stay valid until it is done.
 - Also works natively (`--symmetric`), see [below](#native-build-option-symmetric-abi).
@@ -226,14 +229,19 @@ In C each type gets functions with its name as the prefix (`T_create`, `T_publis
 
 ### Rules for all languages
 
+- The contents of each block are checked once: offsets, alignment, discriminants, unknown flags, `bool`, `char` and UTF-8.
+  The host does this when the writer detaches it ([details](DESIGN.md#checking-the-contents)), otherwise the reader. Invalid
+  data is an error, afterwards the access can't fail.
 - Parameters and results without a list or string are passed as usual.
+- An async function can use the memory of its arguments until it returns, also while it waits. Cancelling the call
+  releases them.
 - The WIT dependencies need the package `test:shm`. The runtime part of the generated code is the
   crate `wasm-shm` for Rust, the generated file `wit_shm.h` for C++, and included for C.
 - The option changes the type of the component, so **both sides have to
   select the same functions**. Composing fails otherwise.
-- Not implemented, reported as an error: `tuple`, `variant`, `enum`, `flags`,
-  `map` and fixed-length lists inside of shared data, constructors, and
-  functions directly inside of a world. Handles, streams and futures inside of
+- Not implemented, reported as an error: `map` and fixed-length lists inside of
+  shared data, records with more than 32 fields, tuples with more than 16
+  elements, constructors, and functions directly inside of a world. Handles, streams and futures inside of
   shared data need support by the host.
 
 DESIGN.md has the [details and the open points](DESIGN.md#draft-a-shared-memory-canonical-option)
@@ -344,6 +352,7 @@ This is a proof of concept. **Don't use the runtime in production.**
 - `runtime --read-limit=N` limits how many blocks each component can attach for reading at the same time, so that a
   slow subscriber can't use up the pool by keeping messages attached. With `--withdraw-leases` a publisher waiting for a
   buffer also gets back the oldest message nobody has attached ([details](DESIGN.md#limiting-slow-subscribers)).
+- `runtime --check=off` doesn't check contents, so the readers do it (for comparisons).
 - On wasm, a partition that doesn't start or end on a page boundary also
   makes the neighboring bytes in those pages visible to whoever attaches it.
 - Mapping replaces the pages of the donated region. Whatever the guest stored
