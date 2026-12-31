@@ -1,0 +1,21 @@
+[package]
+name = "topic-main"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+wasm-shm = { workspace = true }
+wit-bindgen = { workspace = true }
+futures = { workspace = true }
+# native build: links against the library of the callee
+topic-sensor = { path = "../sensor", optional = true, default-features = false, features = ["symmetric"] }
+
+[build-dependencies]
+symmetric-link-search = { workspace = true, optional = true }
+# built before the build script runs, so that it finds the library
+topic-sensor = { path = "../sensor", optional = true, default-features = false, features = ["symmetric"] }
+
+[features]
+default = ["canonical"]
+canonical = ["wasm-shm/canonical", "wit-bindgen/canonical"]
+symmetric = ["wasm-shm/symmetric", "wit-bindgen/symmetric", "dep:symmetric-link-search", "dep:topic-sensor"]

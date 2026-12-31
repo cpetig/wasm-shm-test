@@ -1,0 +1,29 @@
+// Publish and subscribe with known types: a topic is a function returning a stream. The
+// `shared_memory` option of wit-bindgen turns the elements into memory blocks (see README).
+package test:topic;
+
+interface sensor {
+    record sample {
+        channel: string,
+        values: list<f32>,
+        note: option<string>,
+    }
+
+    /// Each call subscribes to the same data. Subscribers share the memory of each element.
+    samples: func() -> stream<list<sample>>;
+
+    /// A stream as an argument: publish these elements as well, without copying them.
+    /// Returns their number after the end of the stream, invalid ones are ignored.
+    merge: async func(more: stream<list<sample>>) -> u32;
+
+    /// measure this many times, then all streams end
+    run: async func(count: u32);
+}
+
+world producer {
+    export sensor;
+}
+
+world consumer {
+    import sensor;
+}

@@ -8,10 +8,14 @@
 //! The storage always belongs to whoever created the [`Buffer`]. A [`Block`] only leases it for
 //! reading: the contents can't change while a `Block` exists, and the owner can write to the
 //! buffer again once all of them are dropped.
-use crate::{Address, AttachOptions, Error, MemoryArea, MemoryBlock, Returned};
+//!
+//! A `stream<T>` in WIT becomes a [`Stream`] of blocks. A [`Topic`] creates such streams and sends
+//! the same block to all of them.
+use crate::{Address, AttachOptions, Error, MemoryArea, MemoryBlock, Publisher, Returned};
 use flat::{Checker, Creator, Flat, View};
 use std::cell::OnceCell;
 use std::marker::PhantomData;
+use wit_bindgen::StreamReader;
 
 /// What can go wrong when passing data in shared memory
 #[derive(Debug)]
@@ -442,5 +446,79 @@ impl<T: Copy> Reply<T> {
 impl<T: Copy> From<Block<T>> for Reply<T> {
     fn from(value: Block<T>) -> Self {
         Self(Returned::Other(value.block), PhantomData)
+    }
+}
+
+/// A `stream<T>` in shared memory: each element is a [`Block`], perhaps shared with other
+/// subscribers of the same [`Topic`].
+pub struct Stream<T: Copy> {
+    reader: StreamReader<MemoryBlock>,
+    phantom: PhantomData<fn() -> T>,
+}
+
+impl<T: Copy> Stream<T> {
+    /// Used by generated code, the contents are checked by [`Block::read`]
+    pub fn new(reader: StreamReader<MemoryBlock>) -> Self {
+        Self {
+            reader,
+            phantom: PhantomData,
+        }
+    }
+
+    /// Wait for the next element, `None` after the end of the stream. The publisher can't reuse the
+    /// memory before the block is dropped.
+    pub async fn next(&mut self) -> Option<Block<T>> {
+        self.reader.next().await.map(Block::from_memory_block)
+    }
+
+    pub fn into_inner(self) -> StreamReader<MemoryBlock> {
+        self.reader
+    }
+}
+
+impl<T: Copy> std::fmt::Debug for Stream<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Stream").finish_non_exhaustive()
+    }
+}
+
+/// Publish values of type `T` to any number of subscribers, without copying them.
+///
+/// To offer it to other components define a function returning `stream<T>` in WIT, the
+/// implementation returns [`Topic::subscribe`]. Dropping the topic ends all streams.
+pub struct Topic<T: Copy> {
+    publisher: Publisher,
+    phantom: PhantomData<fn() -> T>,
+}
+
+impl<T: Flat> Topic<T> {
+    /// A pool of buffers with this size in bytes. One more than the number of messages all
+    /// subscribers together keep, otherwise [`Topic::publish`] waits for them.
+    pub fn new(buffers: u32, size: u32) -> Self {
+        Self {
+            publisher: Publisher::new(buffers, size),
+            phantom: PhantomData,
+        }
+    }
+
+    /// Only gets what is published from now on
+    pub fn subscribe(&self) -> Stream<T> {
+        Stream::new(self.publisher.get_stream())
+    }
+
+    /// Wait for a free buffer, write a value in place and send it to all subscribers.
+    /// A subscriber which isn't waiting for it misses this value.
+    pub async fn publish<F>(&self, f: F) -> Result<(), CallError>
+    where
+        F: for<'a> FnOnce(Creator<'a, T>) -> Result<View<'a, T>, flat::Error>,
+    {
+        let block = self.publisher.allocate().await;
+        write(&block, f)?;
+        Ok(self.publisher.publish(block)?)
+    }
+
+    /// Send existing data, for example from a different topic, without copying it
+    pub fn forward(&self, block: Block<T>) -> Result<(), CallError> {
+        Ok(self.publisher.publish(block.block)?)
     }
 }

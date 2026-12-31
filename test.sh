@@ -70,6 +70,9 @@ USED_UP="message 3: the subscriber used up the pool"
     passes complex $EX/complex.wasm "${ALL[@]}" "$WITHDRAW" &
     # without `--check` the readers check the contents, as they do for unchecked data
     passes typed $EX/typed.wasm "${ALL[@]}" "$WITHDRAW" "$UNCHECKED" &
+    for topic in topic topic-c topic-cpp; do
+        passes $topic $EX/$topic.wasm "${ALL[@]}" "$UNCHECKED" &
+    done
     # these two check that the owner waits for all leases
     passes partition $EX/partition.wasm "${ALL[@]}" &
     passes pool $EX/pool-composed.wasm "${ALL[@]}" &
@@ -113,4 +116,4 @@ passed=$(grep -c '^ok' "$OUT/result")
 failed=$(grep -c '^FAILED' "$OUT/result")
 echo "$passed passed, $failed failed"
 # also notice a check which didn't report anything
-[ "$failed" = 0 ] && [ "$passed" = 134 ]
+[ "$failed" = 0 ] && [ "$passed" = 155 ]

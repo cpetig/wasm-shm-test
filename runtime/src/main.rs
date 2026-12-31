@@ -47,6 +47,8 @@ struct Locks {
 /// the unlinked temp file backing a block and all of its partitions
 pub struct Storage {
     file: i32,
+    /// size in bytes, the file has the same
+    size: u32,
     /// write is exclusive, read is shared: for each byte, independent of the handle used
     locks: std::sync::Mutex<Locks>,
     /// something was unlocked, or a partition is gone
@@ -56,7 +58,7 @@ pub struct Storage {
     /// Ranges with checked contents (start, size, type), these don't overlap: before the next
     /// check somebody has to attach the range for writing, which removes the previous result.
     checked: std::sync::Mutex<Vec<(u64, u32, Vec<u8>)>>,
-    /// The whole file, mapped by the host for its checks when needed: address and size
+    /// The whole file, mapped by the host when needed (up to the end of the last page): address and size
     view: std::sync::OnceLock<(usize, usize)>,
 }
 
@@ -72,6 +74,7 @@ impl Storage {
         unsafe { libc::write(file, (&0u8 as *const u8).cast(), 1) };
         Storage {
             file,
+            size,
             locks: Default::default(),
             released: Default::default(),
             blocks: Default::default(),
@@ -80,26 +83,52 @@ impl Storage {
         }
     }
 
-    /// Are these bytes a valid value? The result is remembered. The caller makes sure that
-    /// nobody writes to them.
-    fn check(&self, start: u64, size: u32, schema: Vec<u8>) -> wasmtime::Result<bool> {
-        let parsed = flat::schema::Schema::parse(&schema)
-            .ok_or_else(|| wasmtime::Error::msg("invalid description of a type"))?;
+    /// Access for the host. The caller makes sure that no guest uses these bytes: it has just
+    /// detached them after writing, and no guest runs meanwhile.
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn contents(&self, start: u64, size: usize) -> &mut [u8] {
         let (address, len) = *self.view.get_or_init(|| {
-            let len = unsafe { libc::lseek64(self.file, 0, libc::SEEK_END) } as usize;
+            let len = (self.size as u64).next_multiple_of(page_size()) as usize;
+            let prot = libc::PROT_READ | libc::PROT_WRITE;
             let address = unsafe {
                 let null = std::ptr::null_mut();
-                libc::mmap64(null, len, libc::PROT_READ, libc::MAP_SHARED, self.file, 0)
+                libc::mmap64(null, len, prot, libc::MAP_SHARED, self.file, 0)
             };
             assert_ne!(address, libc::MAP_FAILED);
             (address as usize, len)
         });
         assert!(start + size as u64 <= len as u64);
-        // Safety: inside of the mapping, which lives as long as `self`. No guest runs meanwhile.
-        let contents = unsafe {
-            std::slice::from_raw_parts((address as *const u8).add(start as usize), size as usize)
+        // Safety: inside of the mapping, which lives as long as `self`
+        unsafe { std::slice::from_raw_parts_mut((address as *mut u8).add(start as usize), size) }
+    }
+
+    /// The pages of a block become visible to others when it is published, so remove what is
+    /// left of previous contents behind the `valid` bytes.
+    /// The writer of this block had exclusive access to all of its `size` bytes.
+    fn clear_rest(&self, start: u64, valid: u32, size: u32) {
+        let page = page_size();
+        let from = start + valid as u64;
+        let last_page = from.next_multiple_of(page);
+        let end = start + size as u64;
+        // nobody owns the rest of the last page of the file
+        let is_last = end == self.size as u64;
+        let to = if is_last {
+            last_page
+        } else {
+            last_page.min(end)
         };
-        let valid = parsed.check(contents);
+        // nothing to publish: `lease` fails
+        if valid > 0 && from < to {
+            unsafe { self.contents(from, (to - from) as usize) }.fill(0);
+        }
+    }
+
+    /// Are these bytes a valid value? The result is remembered, and everything which doesn't
+    /// belong to the value is cleared. The caller makes sure that nobody uses these bytes.
+    fn check(&self, start: u64, size: u32, schema: Vec<u8>) -> wasmtime::Result<bool> {
+        let parsed = flat::schema::Schema::parse(&schema)
+            .ok_or_else(|| wasmtime::Error::msg("invalid description of a type"))?;
+        let valid = parsed.check_and_clear(unsafe { self.contents(start, size as usize) });
         if valid {
             self.checked.lock().unwrap().push((start, size, schema));
         }
@@ -318,7 +347,9 @@ pub struct MyMemory {
 impl MyMemory {
     /// a handle for a guest, `dtor` is the counterpart
     fn new(inner: std::sync::Arc<MyMemoryInner>) -> Self {
-        inner.handles.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        inner
+            .handles
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         MyMemory {
             inner,
             attached: Default::default(),
@@ -662,7 +693,9 @@ unsafe impl<T> Send for SendMemory<T> {}
 mod myshm {
     use std::sync::atomic::Ordering;
 
-    use crate::{page_size, Attached, Buffers, DetachMode, GetBuffers, Kind, MemoryId, MyMemoryInner};
+    use crate::{
+        page_size, Attached, Buffers, DetachMode, GetBuffers, Kind, MemoryId, MyMemoryInner,
+    };
 
     use super::test::shm::exchange::{AttachOptions, BlockLayout, Bytes, Error, MemoryArea};
     use super::{MyAddress, MyMemory, SendMemory};
@@ -830,7 +863,10 @@ mod myshm {
     fn release(buffers: &mut Buffers, inner: &MyMemoryInner, att: Attached, valid: u32) {
         buffers.detach(&att);
         if att.write {
-            inner.valid.store(valid.min(inner.size), Ordering::Relaxed);
+            let valid = valid.min(inner.size);
+            inner.valid.store(valid, Ordering::Relaxed);
+            // before others can access it
+            inner.storage.clear_rest(inner.offset, valid, inner.size);
         }
         inner.storage.unlock(att.lock);
     }
@@ -889,13 +925,8 @@ mod myshm {
             return Ok((Err(Error::Busy),));
         };
         let linear_id = MemoryId(linear.0.cast());
-        let mapped = (view.get_buffers()).map(
-            linear_id,
-            &inner.storage,
-            file_off,
-            map_len as u32,
-            write,
-        );
+        let mapped =
+            (view.get_buffers()).map(linear_id, &inner.storage, file_off, map_len as u32, write);
         let (region, region_off, addr) = match mapped {
             Ok(mapped) => mapped,
             Err(e) => {
@@ -954,7 +985,8 @@ mod myshm {
         let valid = inner.valid.load(Ordering::Relaxed);
         // A mapping which `detach` has kept could change the contents after the check, `lease`
         // would be too late to remove it
-        view.get_buffers().protect(&inner.storage, inner.offset, valid);
+        view.get_buffers()
+            .protect(&inner.storage, inner.offset, valid);
         if inner.storage.check(inner.offset, valid, schema)? {
             Ok((Ok(()),))
         } else {
@@ -1220,7 +1252,10 @@ mod myshm {
         shm.func_wrap("[method]memory-block.is-checked", is_checked::<T>)?;
         shm.func_wrap("[method]memory-block.minimum-size", minimum_size::<T>)?;
         shm.func_wrap("[method]memory-block.clone", mem_clone::<T>)?;
-        shm.func_wrap("[method]memory-block.create-partition", create_partition::<T>)?;
+        shm.func_wrap(
+            "[method]memory-block.create-partition",
+            create_partition::<T>,
+        )?;
         shm.func_wrap("[method]memory-block.lease", lease::<T>)?;
         shm.func_wrap_concurrent("[method]memory-block.released", released::<T>)?;
         shm.func_wrap("[method]memory-block.layout", layout::<T>)?;

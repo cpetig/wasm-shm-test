@@ -463,6 +463,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "topic-main"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "mini-bindgen",
+ "symmetric-link-search",
+ "topic-sensor",
+ "wasm-shm",
+]
+
+[[package]]
+name = "topic-sensor"
+version = "0.1.0"
+dependencies = [
+ "mini-bindgen",
+ "symmetric-link-search",
+ "wasi-clocks",
+ "wasm-shm",
+]
+
+[[package]]
 name = "typed-filter"
 version = "0.1.0"
 dependencies = [

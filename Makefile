@@ -12,9 +12,9 @@ EX := examples/target/wasm32-wasip3/debug
 EXR := examples/target/wasm32-wasip3/release
 NATIVE := --no-default-features -F symmetric
 
-.PHONY: all runtime minimal pub-sub complex partition checked boundary pool limit typed typed-c run-minimal run-pub-sub run-complex run-partition run-checked run-boundary run-pool run-limit run-typed run-typed-c bench native run-native test test-wasm test-native test-typed-native clean
+.PHONY: all runtime minimal pub-sub complex partition checked boundary pool limit typed typed-c topic topic-c run-minimal run-pub-sub run-complex run-partition run-checked run-boundary run-pool run-limit run-typed run-typed-c run-topic run-topic-c bench native run-native test test-wasm test-native test-typed-native clean
 
-all: runtime minimal pub-sub complex partition checked boundary pool limit typed
+all: runtime minimal pub-sub complex partition checked boundary pool limit typed topic
 
 runtime:
 	cd runtime && cargo build
@@ -62,6 +62,16 @@ typed:
 typed-c: typed
 	examples/typed/build-c.sh
 
+# publish and subscribe with types defined in WIT: main, the producer and the pub-sub component
+topic: pub-sub
+	cd examples && cargo build --target wasm32-wasip3 -p topic-main -p topic-sensor
+	wasm-tools compose --skip-validation -o $(EX)/topic-main-sensor.wasm $(EX)/topic-main.wasm -d $(EX)/sensor.wasm
+	wasm-tools compose --skip-validation -o $(EX)/topic.wasm $(EX)/topic-main-sensor.wasm -d pub-sub/target/wasm32-wasip3/debug/pub-sub.wasm
+
+# subscribers in C and C++: needs wasi-sdk (WASI_SDK_PATH)
+topic-c: topic
+	examples/topic/build-c.sh
+
 run-minimal: runtime minimal
 	$(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/minimal.wasm
 
@@ -92,6 +102,12 @@ run-limit: runtime limit
 run-typed: runtime typed
 	$(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/typed.wasm
 
+run-topic: runtime topic
+	$(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/topic.wasm
+
+run-topic-c: runtime topic-c
+	for lang in cpp c; do $(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/topic-$$lang.wasm || exit 1; done
+
 # <caller>-<callee>
 run-typed-c: runtime typed-c
 	for pair in cpp-c c-cpp; do $(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/typed-$$pair.wasm || exit 1; done
@@ -108,7 +124,7 @@ bench:
 # native build option: shared libraries using the symmetric ABI, no wasm runtime involved
 native:
 	cd pub-sub && cargo build --target-dir target/native --workspace $(NATIVE)
-	cd examples && cargo build --target-dir target/native -p starter -p partition -p checked -p pool -p typed-filter -p typed-main $(NATIVE)
+	cd examples && cargo build --target-dir target/native -p starter -p partition -p checked -p pool -p typed-filter -p typed-main -p topic-sensor -p topic-main $(NATIVE)
 
 run-native:
 	cd pub-sub && cargo run --target-dir target/native -p subscriber $(NATIVE)
@@ -117,16 +133,18 @@ run-native:
 	cd examples && cargo run --target-dir target/native -p checked $(NATIVE)
 	cd examples && cargo run --target-dir target/native -p pool $(NATIVE)
 	cd examples && cargo run --target-dir target/native -p typed-main $(NATIVE)
+	cd examples && cargo run --target-dir target/native -p topic-main $(NATIVE)
 
 # Rust, C++ and C in all combinations, without and with sanitizers (needs clang)
 test-typed-native: native
 	examples/typed/test-native.sh
 	examples/typed/test-native.sh --sanitize
+	examples/topic/build-c.sh --native
 
 # all examples in all modes of the host (needs wasi-sdk), natively (needs clang), and gcview (needs Node 22+)
 test: test-wasm test-native
 
-test-wasm: all typed-c
+test-wasm: all typed-c topic-c
 	cd examples && cargo build --target wasm32-wasip3 -p boundary --features trap --target-dir target/trap
 	./test.sh
 

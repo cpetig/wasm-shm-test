@@ -402,6 +402,8 @@ pub mod test {
                 /// detach buffer, consumed bytes have been written/read
                 /// The host might leave the memory accessible, but using it after
                 /// detach is an error.
+                /// After writing, the contents behind the consumed bytes are lost: whoever attaches a lease
+                /// can see whole pages, so the host clears the rest of the last one.
                 #[allow(async_fn_in_trait)]
                 pub fn detach(&self, consumed: Bytes) -> () {
                     unsafe {
@@ -423,6 +425,7 @@ pub mod test {
                 /// `detach` after writing, and the host checks that the contents are a
                 /// valid value of this type: relative offsets (bounds, alignment and no
                 /// overlap), discriminants, flags, bool, char and UTF-8.
+                /// Bytes which don't belong to the value (e.g. padding) can be set to zero.
                 /// The host remembers a successful check until somebody attaches a
                 /// part of these bytes for writing. After an error the block is detached as
                 /// well, but without any valid bytes, so there is nothing to publish.

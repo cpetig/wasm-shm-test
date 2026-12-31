@@ -91,7 +91,11 @@ fn main() {
     println!("ok: reading doesn't change the result");
 
     // writing to a part of the block makes it unknown again
-    let part = |start| block.create_partition(start, 8, AttachOptions::WRITE).unwrap();
+    let part = |start| {
+        block
+            .create_partition(start, 8, AttachOptions::WRITE)
+            .unwrap()
+    };
     let (behind, inside) = (part(16), part(8));
     attach(&behind, AttachOptions::WRITE);
     behind.detach(8);
@@ -101,6 +105,43 @@ fn main() {
     assert!(!block.is_checked(&schema::<Text>()));
     drop((behind, inside));
     println!("ok: writing through a partition invalidates the result");
+
+    // A block used again contains an older message. Natively everybody can access all of the
+    // memory anyway, so only the host of wasm components clears it.
+    let secret = || {
+        let addr = attach(&block, AttachOptions::WRITE);
+        unsafe { addr.write_bytes(b'S', PAGE as usize) };
+        block.detach(PAGE);
+    };
+    // the bytes of the whole page which somebody else can see
+    let visible = || {
+        let lease = block.lease().unwrap();
+        let addr = attach(&lease, AttachOptions::empty());
+        let page = unsafe { std::slice::from_raw_parts(addr, PAGE as usize) }.to_vec();
+        lease.detach(0);
+        page
+    };
+    if cfg!(target_arch = "wasm32") {
+        secret();
+        attach(&block, AttachOptions::WRITE);
+        block.detach(12);
+        let page = visible();
+        assert!(page[..12].iter().all(|b| *b == b'S'));
+        assert!(page[12..].iter().all(|b| *b == 0), "old data behind");
+
+        // record { u8, u32 }, and room behind it which the producer declares as valid
+        secret();
+        let addr = attach(&block, AttachOptions::WRITE);
+        unsafe {
+            addr.write_volatile(1);
+            addr.add(4).cast::<u32>().write_volatile(2);
+        }
+        block.detach_checked(100, &[0x72, 2, 0x7d, 0x79]).unwrap();
+        let page = visible();
+        assert_eq!(page[..8], [1, 0, 0, 0, 2, 0, 0, 0], "old data in padding");
+        assert!(page[8..].iter().all(|b| *b == 0), "old data behind");
+    }
+    println!("ok: old data isn't visible to others");
 
     // Natively everything is part of the same process, so only correct code can be trusted.
     // In wasm this needs `--detach=strict` or `--lease=protect`.
@@ -114,7 +155,10 @@ fn main() {
         assert!(lease.is_checked(&schema::<Text>()));
         let data = attach(&lease, AttachOptions::empty());
         let contents = unsafe { std::slice::from_raw_parts(data, 12) };
-        assert!(Checker::check::<Text>(contents).is_ok(), "checked data has changed");
+        assert!(
+            Checker::check::<Text>(contents).is_ok(),
+            "checked data has changed"
+        );
         lease.detach(0);
     }
     println!("ok: checked data can't change any more");

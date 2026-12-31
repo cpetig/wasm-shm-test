@@ -1,0 +1,22 @@
+[package]
+name = "topic-sensor"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+wasm-shm = { workspace = true }
+wit-bindgen = { workspace = true }
+wasi-clocks = { workspace = true }
+
+[build-dependencies]
+symmetric-link-search = { workspace = true, optional = true }
+
+[lib]
+# wasm-tools compose needs a file name in kebab case
+name = "sensor"
+crate-type = ["cdylib"]
+
+[features]
+default = ["canonical"]
+canonical = ["wasi-clocks/canonical", "wasm-shm/canonical", "wit-bindgen/canonical"]
+symmetric = ["wasi-clocks/symmetric", "wasm-shm/symmetric", "wit-bindgen/symmetric", "dep:symmetric-link-search"]

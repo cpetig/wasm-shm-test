@@ -161,9 +161,9 @@ several hops or readers, or with permanent mappings. That is why this should be 
 2. **Exclusive borrow.** A callee must not keep the lent result buffer, for example with `clone`. This needs a rule in the
    canonical ABI.
 3. **Handles inside of the data.** The index of a resource or stream is only valid in one component. Exclude such types at first?
-4. **`stream<list<T>>`** would naturally be a stream of leases. How does this fit to the existing buffers of streams?
+4. **`stream<list<T>>`** is a stream of leases in the prototype. How does this fit to the existing buffers of streams?
 5. **Padding and leftovers.** A reused block still contains old data in padding and after the valid bytes, up to the end of
-   the page. Who has to clear it?
+   the page. In the prototype the host clears both when the writer detaches. Should this be required?
 6. **Page size.** Locks are per byte, protection is per page. Should partitions between components be page aligned?
 7. **64 bit memories** need wider sizes, and perhaps a second layout.
 

@@ -358,8 +358,9 @@ the component remains `list<reading>`. That is what the rewriting can't provide:
 
 **What is missing.**
 
-1. **Types of streams.** `publish` and `stream<memory-block>` of pub-sub don't have a type, see
-   [Checking the contents](#checking-the-contents).
+1. **Types of streams.** The generators turn `stream<list<T>>` into `stream<memory-block>`, so the type is known on both sides, but not
+   to the host. As a canonical option `stream<list<T>>` would remain the type of the component, composing different types would fail,
+   and the host could check each element without a description.
 2. **Exclusive borrow.** The callee can `clone` the borrowed result buffer and
    use it after the call. It can't change published data this way, but it can
    see later contents, or block the owner by keeping it attached. The canonical
@@ -370,11 +371,10 @@ the component remains `list<reading>`. That is what the rewriting can't provide:
    only means something to one component. Either the host translates it when
    publishing, or handles are passed separately and the data refers to them by
    position.
-5. **`stream<list<T>>` and `future<string>`.** These would become streams of
-   leases, as in pub-sub.
-6. **Stale data.** A block used again still contains the previous message in
-   padding and behind the lease up to the end of the page, visible to the next
-   reader.
+5. **`future<string>`**, and streams inside of other types. Streams are blocks sent one by one, see
+   [Topics](#topics-streams-of-leases).
+6. **Old data for a writer.** Whoever gets a block to write to it can see its previous contents, for example the callee in the
+   buffer for the result. Readers can't, see [Old data](#old-data).
 7. **Shared pages.** Locks are per byte, but mappings are per page. A component
    writing to a partition can also reach its neighbors in the same page, even if
    they are leased. Between components which don't trust each other partitions
@@ -430,6 +430,44 @@ sequenceDiagram
 
 [`examples/checked`](examples/checked/src/main.rs) plays a faulty producer (`make run-checked`). Natively the library which
 implements the exchange does the same, but everything is part of one process there: this only finds mistakes.
+
+### Old data
+
+A block is used again and again, so it contains older messages, perhaps for somebody else. A reader maps whole pages, and even
+inside of a value there are bytes nobody has written: padding, the unused part of a `variant`, or
+room between lists. (Compilers also copy padding together with a struct, then it contains leftovers of the stack.) The host clears them while the
+writer still has exclusive access:
+
+- **`detach`** clears from the last valid byte to the end of its page, or of the partition. Pages behind are not
+  mapped for a lease.
+- **`detach-checked`** also clears every byte which doesn't belong to the value, as it visits all parts of the value anyway.
+
+This costs nothing measurable for lists of numbers, and about 10 % for a list of many short strings (`make bench`). There are limits:
+
+- A writer can see the previous contents, and nobody clears what it declares as valid with a plain `detach`.
+- With `--detach=keep` a former reader keeps its mapping, so it can see the next message as well.
+- Neighbors in the same page remain visible if a partition isn't page aligned.
+- The native build doesn't clear anything, because all of the memory is accessible there.
+
+### Topics: streams of leases
+
+A publisher doesn't need its own kind of type in WIT, a function returning `stream<list<sample>>` is sufficient. The generated code
+uses three parts:
+
+```mermaid
+flowchart LR
+    P[producer] -- "allocate, publish" --> B[pub-sub component:<br/>pool of blocks]
+    B -- "stream of leases" --> P
+    P -- "samples() -> stream" --> S1[subscriber 1]
+    P -- "samples() -> stream" --> S2[subscriber 2]
+```
+
+- **The type** is only known at the edges, from the WIT. The producer writes a `sample` list and the host checks it. The subscriber
+  asks whether the block was checked as the type of *its* WIT, and checks it itself otherwise.
+- **The pub-sub component** doesn't know the type, so one implementation is sufficient for all topics. It isn't visible for
+  the subscribers: they just get the readable end of a stream.
+- **Elements** are leases, so the data is written once, no matter how many subscribers there are. The size of the pool limits how many
+  messages all subscribers can keep.
 
 ## Ownership transfer in detail
 

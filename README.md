@@ -119,6 +119,7 @@ The examples build on each other:
 | 4a | [`examples/checked`](examples/checked/src/main.rs) | a faulty producer can't publish invalid data, the host checks it (`make run-checked`) |
 | 4b | [`examples/boundary`](examples/boundary/src/main.rs) | a faulty producer can't change data it has published, if the host protects leases (`make run-boundary`) |
 | 5 | [`examples/typed`](examples/typed) | ordinary WIT with lists, strings and records, passed in shared memory by [generated code](#generating-code-the-shared_memory-option) in Rust, C++ and C |
+| 5b | [`examples/topic`](examples/topic) | publish and subscribe [with types defined in WIT](#publish-and-subscribe-streamt): a producer in Rust, subscribers in Rust, C++ and C (`make run-topic`) |
 | 6 | [`examples/pool`](examples/pool/src/main.rs) | a publisher recycling its buffers: leases, waiting for subscribers, forwarding existing data |
 | 6b | [`examples/limit`](examples/limit/src/main.rs) | a slow subscriber can't use up the pool, if the host limits its attachments and withdraws unused leases (`make run-limit`) |
 | 7 | [`examples/bench`](examples/bench) | attaching, reading and the copying ABI compared (`make bench`) |
@@ -227,6 +228,44 @@ In C each type gets functions with its name as the prefix (`T_create`, `T_publis
 - Also works natively (`--symmetric`), see [below](#native-build-option-symmetric-abi).
 - Not implemented: `--split-interfaces` for C++, and `--no-helpers` for C.
 
+### Publish and subscribe: `stream<T>`
+
+A topic is a function returning a stream, so both sides know its type from the WIT:
+
+```wit
+interface sensor {
+    /// each call subscribes to the same data
+    samples: func() -> stream<list<sample>>;
+}
+```
+
+The generated code turns this into a stream of blocks. All subscribers get a lease of the same block, nothing is copied. In
+Rust the producer needs a `Topic`, which contains the pool of buffers:
+
+```rust
+let topic = Topic::<List<Sample>>::new(4, 1024); // buffers, size
+// implementation of `samples`
+fn samples() -> Stream<List<Sample>> { topic().subscribe() }
+// waits for a free buffer, writes in place and sends it to all subscribers
+topic.publish(|mut w| { /* ... */ w.finish() }).await?;
+```
+
+```rust
+let mut stream = samples();
+while let Some(block) = stream.next().await {
+    block.read(|samples| /* read in place */)?;
+} // dropping the block gives the buffer back to the producer
+```
+
+- C++ has the same `Stream<T>`, with `co_await stream.Next()`. In C read from the stream of blocks as usual, and convert each with
+  `T_from_memory_block`. There is no `Topic` for them yet, use the interface `test:shm/pub-sub` directly.
+- A stream can be an argument as well. `topic.forward(block)` publishes data of somebody else without copying it.
+- `Topic` uses the [`pub-sub`](pub-sub) component, so this has to be part of the composition. A subscriber which isn't waiting for the next element
+  misses it.
+- The component model only sees `stream<memory-block>`. So composing doesn't notice if the types differ, but reading does:
+  the contents are checked against the type of the reader.
+- State shared by several calls of a component needs a `static`: with `wasm32-wasip3` each task has its own `thread_local!`.
+
 ### Rules for all languages
 
 - The contents of each block are checked once: offsets, alignment, discriminants, unknown flags, `bool`, `char` and UTF-8.
@@ -239,6 +278,7 @@ In C each type gets functions with its name as the prefix (`T_create`, `T_publis
   crate `wasm-shm` for Rust, the generated file `wit_shm.h` for C++, and included for C.
 - The option changes the type of the component, so **both sides have to
   select the same functions**. Composing fails otherwise.
+- `stream<T>` is supported as a whole parameter or result, but not inside of other types.
 - Not implemented, reported as an error: `map` and fixed-length lists inside of
   shared data, records with more than 32 fields, tuples with more than 16
   elements, constructors, and functions directly inside of a world. Handles, streams and futures inside of
@@ -287,6 +327,7 @@ submodules (`git submodule update --init --recursive`).
 make run-minimal     # prints "... = 3"
 make run-pub-sub     # two subscribers receive values, one per second
 make run-complex     # two subscribers print "hello one" ... "hello ten"
+make run-topic       # publish and subscribe with types from WIT
 make run-pool        # recycling buffers, waiting for subscribers
 make run-partition   # prints one "ok:" line per checked rule
 make run-typed       # generated code for lists and records, one "ok:" line per check
@@ -353,6 +394,8 @@ This is a proof of concept. **Don't use the runtime in production.**
   slow subscriber can't use up the pool by keeping messages attached. With `--withdraw-leases` a publisher waiting for a
   buffer also gets back the oldest message nobody has attached ([details](DESIGN.md#limiting-slow-subscribers)).
 - `runtime --check=off` doesn't check contents, so the readers do it (for comparisons).
+- The host clears old data before others can see it: the rest of the last page at `detach`, and all bytes which don't belong to the
+  value at `detach-checked` ([details](DESIGN.md#old-data)).
 - On wasm, a partition that doesn't start or end on a page boundary also
   makes the neighboring bytes in those pages visible to whoever attaches it.
 - Mapping replaces the pages of the donated region. Whatever the guest stored
