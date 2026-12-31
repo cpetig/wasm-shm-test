@@ -119,7 +119,7 @@ The examples build on each other:
 | 4a | [`examples/checked`](examples/checked/src/main.rs) | a faulty producer can't publish invalid data, the host checks it (`make run-checked`) |
 | 4b | [`examples/boundary`](examples/boundary/src/main.rs) | a faulty producer can't change data it has published, if the host protects leases (`make run-boundary`) |
 | 5 | [`examples/typed`](examples/typed) | ordinary WIT with lists, strings and records, passed in shared memory by [generated code](#generating-code-the-shared_memory-option) in Rust, C++ and C |
-| 5b | [`examples/topic`](examples/topic) | publish and subscribe [with types defined in WIT](#publish-and-subscribe-streamt): a producer in Rust, subscribers in Rust, C++ and C (`make run-topic`) |
+| 5b | [`examples/topic`](examples/topic) | publish and subscribe [with types defined in WIT](#publish-and-subscribe-streamt): producers and subscribers in Rust, C++ and C (`make run-topic`) |
 | 6 | [`examples/pool`](examples/pool/src/main.rs) | a publisher recycling its buffers: leases, waiting for subscribers, forwarding existing data, queues for slow subscribers |
 | 6b | [`examples/limit`](examples/limit/src/main.rs) | a slow subscriber can't use up the pool, if the host limits its attachments and withdraws unused leases (`make run-limit`) |
 | 7 | [`examples/bench`](examples/bench) | attaching, reading and the copying ABI compared (`make bench`) |
@@ -257,8 +257,13 @@ while let Some(block) = stream.next().await {
 } // dropping the block gives the buffer back to the producer
 ```
 
-- C++ has the same `Stream<T>`, with `co_await stream.Next()`. In C read from the stream of blocks as usual, and convert each with
-  `T_from_memory_block`. There is no `Topic` for them yet, use the interface `test:shm/pub-sub` directly.
+- C++ has the same `Stream<T>` and `Topic<T>`, with `co_await stream.Next()`, `topic.Subscribe(queue)` and
+  `co_await topic.Publish(f)`. As usual `f` is a `bool(wit::flat::Writer &, T &)`.
+- In C read from the stream of blocks as usual, and convert each with `T_from_memory_block`. The producer uses `T_topic_new`,
+  `T_topic_subscribe`, `T_topic_allocate`, `T_topic_send` and `T_topic_drop`: allocate a buffer, write to it as for an argument
+  (`T_create`, `T_publish`), and send the block.
+- The world of a producer in C++ or C needs `import test:shm/pub-sub;`, otherwise nothing of this is generated. In Rust the crate
+  `wasm-shm` contains this import. See the [producers in all three languages](examples/topic).
 - A stream can be an argument as well. `topic.forward(block)` publishes data of somebody else without copying it.
 - Each subscription has a queue for unread elements. If it is full the oldest one is lost for each new one, so with a size of 1 a slow
   subscriber always gets the latest. The publisher never waits for somebody to read
@@ -330,6 +335,7 @@ make run-minimal     # prints "... = 3"
 make run-pub-sub     # two subscribers receive values, one per second
 make run-complex     # two subscribers print "hello one" ... "hello ten"
 make run-topic       # publish and subscribe with types from WIT
+make run-topic-c     # the same in C++ and C (needs wasi-sdk)
 make run-pool        # recycling buffers, waiting for subscribers
 make run-partition   # prints one "ok:" line per checked rule
 make run-typed       # generated code for lists and records, one "ok:" line per check

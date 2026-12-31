@@ -468,6 +468,8 @@ flowchart LR
   asks whether the block was checked as the type of *its* WIT, and checks it itself otherwise.
 - **The pub-sub component** doesn't know the type, so one implementation is sufficient for all topics. It isn't visible for
   the subscribers: they just get the readable end of a stream.
+  A producer in C++ or C imports its interface in the world, then the generator adds a typed `Topic` (C: `T_topic_*`). In Rust this
+  is part of the crate `wasm-shm`.
 - **Elements** are leases, so the data is written once, no matter how many subscribers there are. The size of the pool limits how many
   messages all subscribers can keep.
 

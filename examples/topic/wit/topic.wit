@@ -26,6 +26,13 @@ world producer {
     export sensor;
 }
 
+/// The same in C++ and C. In Rust the crate wasm-shm imports the interface for publishing.
+world producer-c {
+    import test:shm/pub-sub;
+    import wasi:clocks/monotonic-clock@0.3.0;
+    export sensor;
+}
+
 world consumer {
     import sensor;
 }

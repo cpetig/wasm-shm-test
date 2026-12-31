@@ -70,9 +70,7 @@ USED_UP="message 3: the subscriber used up the pool"
     passes complex $EX/complex.wasm "${ALL[@]}" "$WITHDRAW" &
     # without `--check` the readers check the contents, as they do for unchecked data
     passes typed $EX/typed.wasm "${ALL[@]}" "$WITHDRAW" "$UNCHECKED" &
-    for topic in topic topic-c topic-cpp; do
-        passes $topic $EX/$topic.wasm "${ALL[@]}" "$UNCHECKED" &
-    done
+    passes topic $EX/topic.wasm "${ALL[@]}" "$UNCHECKED" &
     # these two check that the owner waits for all leases
     passes partition $EX/partition.wasm "${ALL[@]}" &
     passes pool $EX/pool-composed.wasm "${ALL[@]}" &
@@ -100,6 +98,8 @@ USED_UP="message 3: the subscriber used up the pool"
     # C and C++, <caller>-<callee>: the same output as in Rust
     for pair in rust-c rust-cpp c-rust c-c c-cpp cpp-rust cpp-c cpp-cpp; do
         passes typed-$pair $EX/typed-$pair.wasm "${ALL[@]}" "$WITHDRAW" "$UNCHECKED" &
+        # <subscriber>-<producer>
+        passes topic-$pair $EX/topic-$pair.wasm "${ALL[@]}" "$UNCHECKED" &
     done
     wait
     for pair in rust-c rust-cpp c-rust c-c c-cpp cpp-rust cpp-c cpp-cpp; do
@@ -116,4 +116,4 @@ passed=$(grep -c '^ok' "$OUT/result")
 failed=$(grep -c '^FAILED' "$OUT/result")
 echo "$passed passed, $failed failed"
 # also notice a check which didn't report anything
-[ "$failed" = 0 ] && [ "$passed" = 155 ]
+[ "$failed" = 0 ] && [ "$passed" = 197 ]

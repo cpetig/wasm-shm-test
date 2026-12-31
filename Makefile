@@ -68,7 +68,7 @@ topic: pub-sub
 	wasm-tools compose --skip-validation -o $(EX)/topic-main-sensor.wasm $(EX)/topic-main.wasm -d $(EX)/sensor.wasm
 	wasm-tools compose --skip-validation -o $(EX)/topic.wasm $(EX)/topic-main-sensor.wasm -d pub-sub/target/wasm32-wasip3/debug/pub-sub.wasm
 
-# subscribers in C and C++: needs wasi-sdk (WASI_SDK_PATH)
+# producer and subscribers in C and C++: needs wasi-sdk (WASI_SDK_PATH)
 topic-c: topic
 	examples/topic/build-c.sh
 
@@ -105,8 +105,9 @@ run-typed: runtime typed
 run-topic: runtime topic
 	$(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/topic.wasm
 
+# <subscriber>-<producer>
 run-topic-c: runtime topic-c
-	for lang in cpp c; do $(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/topic-$$lang.wasm || exit 1; done
+	for pair in cpp-c c-cpp; do $(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/topic-$$pair.wasm || exit 1; done
 
 # <caller>-<callee>
 run-typed-c: runtime typed-c
