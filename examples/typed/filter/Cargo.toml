@@ -7,6 +7,9 @@ edition.workspace = true
 wasm-shm = { workspace = true }
 wit-bindgen = { workspace = true }
 
+[build-dependencies]
+symmetric-link-search = { workspace = true, optional = true }
+
 [lib]
 # wasm-tools compose needs a file name in kebab case
 name = "filter"
@@ -15,3 +18,4 @@ crate-type = ["cdylib"]
 [features]
 default = ["canonical"]
 canonical = ["wasm-shm/canonical", "wit-bindgen/canonical"]
+symmetric = ["wasm-shm/symmetric", "wit-bindgen/symmetric", "dep:symmetric-link-search"]

@@ -456,6 +456,7 @@ name = "typed-filter"
 version = "0.1.0"
 dependencies = [
  "mini-bindgen",
+ "symmetric-link-search",
  "wasm-shm",
 ]
 
@@ -464,6 +465,8 @@ name = "typed-main"
 version = "0.1.0"
 dependencies = [
  "mini-bindgen",
+ "symmetric-link-search",
+ "typed-filter",
  "wasm-shm",
 ]
 

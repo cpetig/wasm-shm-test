@@ -10,6 +10,11 @@ wit_bindgen::generate!({
     shared_memory: ["test:typed/analysis"],
 });
 
+// native build: the library of the callee, in any language
+#[cfg(feature = "symmetric")]
+#[link(name = "filter")]
+unsafe extern "C" {}
+
 type List<T> = flat::Vec<T, u32>;
 
 fn reading<'a>(

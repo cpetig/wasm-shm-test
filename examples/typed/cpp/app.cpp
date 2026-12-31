@@ -58,6 +58,15 @@ static bool busy(const Buffer &buffer) {
 
 static bool available(const Buffer &buffer) { return write_attach(buffer.get()).has_value(); }
 
+// only wasm: natively there isn't any memory which the host attaches to
+static size_t memory_pages() {
+#ifdef __wasm__
+  return __builtin_wasm_memory_size(0);
+#else
+  return 0;
+#endif
+}
+
 int main() {
   Buffer arguments(4096);
   auto readings = ok(arguments.Fill<flat::List<FlatReading>>([](flat::Writer &w, auto &list) {
@@ -190,10 +199,10 @@ int main() {
     Accumulator accumulator;
     accumulator.Add(ramp);
     accumulator.Add(ramp);
-    const size_t pages = __builtin_wasm_memory_size(0);
+    const size_t pages = memory_pages();
     for (int i = 0; i < 1000; ++i)
       CHECK(ok(ok(accumulator.Samples(total)).Read())->size() == 40000);
-    CHECK(__builtin_wasm_memory_size(0) == pages);
+    CHECK(memory_pages() == pages);
   }
   std::puts("ok: 1000 calls without growing memory");
 

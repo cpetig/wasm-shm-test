@@ -23,6 +23,15 @@ typedef test_typed_analysis_own_accumulator_t accumulator_t;
   } while (0)
 #define OK(status) CHECK((status) == APP_SHM_OK)
 
+// only wasm: natively there isn't any memory which the host attaches to
+static size_t memory_pages(void) {
+#ifdef __wasm__
+  return __builtin_wasm_memory_size(0);
+#else
+  return 0;
+#endif
+}
+
 static buffer_t new_buffer(uint32_t size) {
   return test_shm_exchange_constructor_memory_block(size);
 }
@@ -305,13 +314,13 @@ int main(void) {
   accumulator = test_typed_analysis_constructor_accumulator();
   add(accumulator, ramp_block);
   add(accumulator, ramp_block);
-  size_t pages = __builtin_wasm_memory_size(0);
+  size_t pages = memory_pages();
   for (int i = 0; i < 1000; ++i) {
     block = all_samples(accumulator, total);
     CHECK(samples_count(block) == 40000);
     SAMPLES(drop)(block);
   }
-  CHECK(__builtin_wasm_memory_size(0) == pages);
+  CHECK(memory_pages() == pages);
   puts("ok: 1000 calls without growing memory");
 
   test_typed_analysis_accumulator_drop_own(accumulator);

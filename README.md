@@ -221,7 +221,8 @@ In C each type gets functions with its name as the prefix (`T_create`, `T_publis
   error, afterwards the access doesn't need any checks. Rust checks at each access instead.
 - C++ needs `std::expected` (C++23, or a replacement for C++20), and references passed to an async
   function have to stay valid until it is done.
-- Not implemented: `--symmetric` (native) for both, `--split-interfaces` for C++, and `--no-helpers` for C.
+- Also works natively (`--symmetric`), see [below](#native-build-option-symmetric-abi).
+- Not implemented: `--split-interfaces` for C++, and `--no-helpers` for C.
 
 ### Rules for all languages
 
@@ -297,7 +298,7 @@ make run-typed-c     # the same between C++ and C (needs wasi-sdk, set WASI_SDK_
 
 On `wasm32-wasip3`, Rust's `main` is exported as the asynchronous WASI 0.3
 `wasi:cli/run`, so components can wait on streams from `main` with
-`wit_bindgen::block_on`. The runtime (wasmtime 46) runs that export, and
+`wit_bindgen::block_on`. The runtime (wasmtime 52) runs that export, and
 falls back to the synchronous 0.2 one for older components.
 
 ## Native build option (symmetric ABI)
@@ -317,7 +318,13 @@ cd pub-sub && cargo run -p subscriber --no-default-features -F symmetric
 cd examples && cargo run -p starter --no-default-features -F symmetric
 ```
 
-or `make native` / `make run-native`. `make test` runs all examples in every mode of the host, and natively. Use `cargo run`: it sets the library path
+The typed example shows that the `shared_memory` option works natively, in all combinations of Rust, C++ and C
+(`make test-typed-native`, needs clang). Add `--symmetric` to the options of `wit-bindgen c` or `cpp`, and link with
+`libpub_sub.so`, which implements `test:shm/exchange`, see
+[`test-native.sh`](examples/typed/test-native.sh). `sizeof` and layout of the data don't change, so 64 bit code
+uses 32 bit offsets as well.
+
+Build with `make native` / `make run-native`. `make test` runs all examples in every mode of the host, and natively. Use `cargo run`: it sets the library path
 for the shared libraries, while running a binary directly needs
 `LD_LIBRARY_PATH`.
 
@@ -343,7 +350,7 @@ This is a proof of concept. **Don't use the runtime in production.**
   there before is hidden while a block is attached, which is why storage must
   be dedicated to attachments.
 - `create-local` is only implemented in the native build.
-- `examples/typed` and `examples/bench` are only built for wasm so far.
+- `examples/bench` is only built for wasm so far.
 - `publish` doesn't wait for slow subscribers: a write that can't complete
   immediately is dropped. Blocking attachments are a planned extension.
 - The checked-in bindings under `pub-sub/rust-client/src` and

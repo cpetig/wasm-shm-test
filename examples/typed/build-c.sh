@@ -4,8 +4,8 @@
 set -e
 cd "$(dirname "$0")"
 SDK=${WASI_SDK_PATH:-/opt/wasi-sdk}
-# wasm32-wasip3 of wasi-sdk 35 uses cooperative threads, which Wasmtime 46 doesn't support yet
-CLANG=$SDK/bin/wasm32-wasip2-clang
+# needs `wasm_component_model_threading` enabled in Wasmtime (52 or newer)
+CLANG=$SDK/bin/wasm32-wasip3-clang
 if [ ! -x "$CLANG" ]; then
     echo "$CLANG not found, please set WASI_SDK_PATH" >&2
     exit 1

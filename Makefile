@@ -12,7 +12,7 @@ EX := examples/target/wasm32-wasip3/debug
 EXR := examples/target/wasm32-wasip3/release
 NATIVE := --no-default-features -F symmetric
 
-.PHONY: all runtime minimal pub-sub complex partition boundary pool limit typed typed-c run-minimal run-pub-sub run-complex run-partition run-boundary run-pool run-limit run-typed run-typed-c bench native run-native test test-wasm test-native clean
+.PHONY: all runtime minimal pub-sub complex partition boundary pool limit typed typed-c run-minimal run-pub-sub run-complex run-partition run-boundary run-pool run-limit run-typed run-typed-c bench native run-native test test-wasm test-native test-typed-native clean
 
 all: runtime minimal pub-sub complex partition boundary pool limit typed
 
@@ -100,15 +100,21 @@ bench:
 # native build option: shared libraries using the symmetric ABI, no wasm runtime involved
 native:
 	cd pub-sub && cargo build --target-dir target/native --workspace $(NATIVE)
-	cd examples && cargo build --target-dir target/native -p starter -p partition -p pool $(NATIVE)
+	cd examples && cargo build --target-dir target/native -p starter -p partition -p pool -p typed-filter -p typed-main $(NATIVE)
 
 run-native:
 	cd pub-sub && cargo run --target-dir target/native -p subscriber $(NATIVE)
 	cd examples && cargo run --target-dir target/native -p starter $(NATIVE)
 	cd examples && cargo run --target-dir target/native -p partition $(NATIVE)
 	cd examples && cargo run --target-dir target/native -p pool $(NATIVE)
+	cd examples && cargo run --target-dir target/native -p typed-main $(NATIVE)
 
-# all examples in all modes of the host (needs wasi-sdk), and gcview (needs Node 22+)
+# Rust, C++ and C in all combinations, without and with sanitizers (needs clang)
+test-typed-native: native
+	examples/typed/test-native.sh
+	examples/typed/test-native.sh --sanitize
+
+# all examples in all modes of the host (needs wasi-sdk), natively (needs clang), and gcview (needs Node 22+)
 test: test-wasm test-native
 
 test-wasm: all typed-c
@@ -117,6 +123,7 @@ test-wasm: all typed-c
 
 test-native: native
 	$(MAKE) run-native
+	$(MAKE) test-typed-native
 
 clean:
 	cd runtime && cargo clean
