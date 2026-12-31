@@ -1150,7 +1150,9 @@ fn main() -> anyhow::Result<()> {
         config
             //.async_support(true)
             .wasm_component_model(true)
-            .wasm_component_model_async(true);
+            .wasm_component_model_async(true)
+            // used by the C library of wasi-sdk for wasm32-wasip3
+            .wasm_component_model_threading(true);
 
         let engine = Engine::new(&config)?;
         // the composed component to run, see README

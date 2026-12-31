@@ -7,9 +7,9 @@ edition = "2021"
 anyhow = "1.0.93"
 libc = "0.2.166"
 tokio = "1.47.1"
-wasmtime = { git = "https://github.com/bytecodealliance/wasmtime.git", branch = "release-46.0.0" }
-wasmtime-wasi = { git = "https://github.com/bytecodealliance/wasmtime.git", branch = "release-46.0.0", features = ["p3"] }
-wasmtime-wasi-io = { git = "https://github.com/bytecodealliance/wasmtime.git", branch = "release-46.0.0" }
+wasmtime = "52.0.1"
+wasmtime-wasi = { version = "52.0.1", features = ["p3"] }
+wasmtime-wasi-io = "52.0.1"
 
 # wasmtime compiles the component at each start, this is very slow without optimization
 [profile.dev.package."*"]
