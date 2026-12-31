@@ -43,7 +43,10 @@ impl LockTable {
 
 #[cfg(feature = "symmetric")]
 enum Kind {
+    // frees the storage
     Root,
+    // the storage belongs to someone else (`create-local`)
+    Local,
     // keeps the parent's storage alive, and the range is registered
     // in the parent while this block lives (see Drop)
     Partition(Arc<MyMemory>, u32),
@@ -120,6 +123,12 @@ impl pub_sub::Guest for SharedImpl {
 impl exchange::GuestAddress for Dummy {}
 
 #[cfg(feature = "symmetric")]
+fn storage_layout(size: u32) -> std::alloc::Layout {
+    // allocating zero bytes is undefined
+    std::alloc::Layout::from_size_align(size.max(1) as usize, 8).unwrap()
+}
+
+#[cfg(feature = "symmetric")]
 impl MyMemory {
     fn with(
         address: *mut u8,
@@ -142,9 +151,11 @@ impl MyMemory {
     }
 
     fn new(size: u32) -> Arc<Self> {
-        let address = unsafe {
-            std::alloc::alloc(std::alloc::Layout::from_size_align(size as usize, 8).unwrap())
-        };
+        let layout = storage_layout(size);
+        let address = unsafe { std::alloc::alloc(layout) };
+        if address.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
         MyMemory::with(address, size, true, Default::default(), Kind::Root)
     }
 
@@ -180,7 +191,9 @@ impl MyMemory {
 impl Drop for MyMemory {
     fn drop(&mut self) {
         match &self.kind {
-            Kind::Root => {}
+            // Partitions and leases hold a reference to this block, so nobody uses it any more.
+            Kind::Root => unsafe { std::alloc::dealloc(self.address, storage_layout(self.capacity)) },
+            Kind::Local => {}
             // last handle of a partition is gone: its range is free again
             Kind::Partition(parent, start) => {
                 let mut list = parent.partitions.lock().unwrap();
@@ -270,7 +283,7 @@ impl exchange::GuestMemoryBlock for Arc<MyMemory> {
             buffer.size,
             true,
             Default::default(),
-            Kind::Root,
+            Kind::Local,
         ))
     }
     fn clone(&self) -> MemoryBlock {
