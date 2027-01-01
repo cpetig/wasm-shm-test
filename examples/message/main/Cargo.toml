@@ -1,0 +1,13 @@
+[package]
+name = "message-main"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+wasm-shm = { workspace = true }
+wit-bindgen = { workspace = true }
+futures = { workspace = true }
+
+[features]
+default = ["canonical"]
+canonical = ["wasm-shm/canonical", "wit-bindgen/canonical"]

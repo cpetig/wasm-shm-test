@@ -12,9 +12,9 @@ EX := examples/target/wasm32-wasip3/debug
 EXR := examples/target/wasm32-wasip3/release
 NATIVE := --no-default-features -F symmetric
 
-.PHONY: all runtime minimal pub-sub complex partition checked boundary pool limit typed typed-c topic topic-c run-minimal run-pub-sub run-complex run-partition run-checked run-boundary run-pool run-limit run-typed run-typed-c run-topic run-topic-c bench native run-native test test-wasm test-native test-typed-native clean
+.PHONY: all runtime minimal pub-sub complex partition checked boundary handover pool limit typed typed-c topic topic-c message run-minimal run-pub-sub run-complex run-partition run-checked run-boundary run-handover run-pool run-limit run-typed run-typed-c run-topic run-topic-c run-message bench native run-native test test-wasm test-native test-typed-native clean
 
-all: runtime minimal pub-sub complex partition checked boundary pool limit typed topic
+all: runtime minimal pub-sub complex partition checked boundary handover pool limit typed topic message
 
 runtime:
 	cd runtime && cargo build
@@ -40,6 +40,11 @@ checked:
 # a faulty producer tries to change published data
 boundary:
 	cd examples && cargo build --target wasm32-wasip3 -p boundary
+
+# a block moves to another component, which must not see its previous contents
+handover:
+	cd examples && cargo build --target wasm32-wasip3 -p handover-main -p handover-peer
+	wac plug -o $(EX)/handover.wasm $(EX)/handover-main.wasm --plug $(EX)/peer.wasm
 
 # a publisher recycling its buffers, composed with the pub-sub component
 # (validation is skipped: it exports async wasi:cli/run)
@@ -73,6 +78,11 @@ topic: pub-sub
 topic-c: topic
 	examples/topic/build-c.sh
 
+# publish and subscribe with a resource lending its contents, without the pub-sub component
+message:
+	cd examples && cargo build --target wasm32-wasip3 -p message-main -p message-source
+	wac plug -o $(EX)/message.wasm $(EX)/message-main.wasm --plug $(EX)/message_source.wasm
+
 run-minimal: runtime minimal
 	$(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/minimal.wasm
 
@@ -94,6 +104,10 @@ run-boundary: runtime boundary
 	$(RUNTIME) --detach=keep --lease=protect $(EX)/boundary.wasm
 	$(RUNTIME) --detach=alternate --lease=protect $(EX)/boundary.wasm
 
+run-handover: runtime handover
+	$(RUNTIME) --detach=strict $(EX)/handover.wasm
+	$(RUNTIME) --detach=keep --lease=protect $(EX)/handover.wasm
+
 run-pool: runtime pool
 	$(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/pool-composed.wasm
 
@@ -106,6 +120,9 @@ run-typed: runtime typed
 run-topic: runtime topic
 	$(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/topic.wasm
 
+run-message: runtime message
+	$(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/message.wasm
+
 # <subscriber>-<producer>
 run-topic-c: runtime topic-c
 	for pair in cpp-c c-cpp; do $(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/topic-$$pair.wasm || exit 1; done
@@ -114,7 +131,8 @@ run-topic-c: runtime topic-c
 run-typed-c: runtime typed-c
 	for pair in cpp-c c-cpp; do $(RUNTIME) $(DETACH) $(LEASE) $(LIMIT) $(EX)/typed-$$pair.wasm || exit 1; done
 
-# compares attaching, reading and the copying ABI for both ways to detach (optimized build)
+# compares attaching, reading, results, handing over memory and the copying ABI for both ways to
+# detach (optimized build)
 bench:
 	cd runtime && cargo build --release
 	cd examples && cargo build --release --target wasm32-wasip3 -p bench-main -p bench-callee
@@ -122,6 +140,7 @@ bench:
 	runtime/target/release/runtime --detach=strict $(EXR)/bench.wasm
 	runtime/target/release/runtime --detach=keep $(EXR)/bench.wasm
 	runtime/target/release/runtime --detach=keep --lease=protect $(EXR)/bench.wasm
+	runtime/target/release/runtime --detach=keep --handover=trust $(EXR)/bench.wasm
 
 # native build option: shared libraries using the symmetric ABI, no wasm runtime involved
 native:

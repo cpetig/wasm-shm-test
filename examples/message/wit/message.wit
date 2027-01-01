@@ -1,0 +1,31 @@
+/// Publish and subscribe with nothing but usual WIT: each subscriber gets a stream of messages, a
+/// message is a resource lending its contents. Compare this to `stream<list<sample>>` in ../topic, which
+/// needs the host or a separate component to share the elements between the subscribers.
+package test:message;
+
+interface source {
+    record sample {
+        channel: string,
+        values: list<f32>,
+    }
+
+    /// Several messages can refer to the same data, it is reused after the last one is dropped.
+    resource message {
+        number: func() -> u32;
+        /// Access without a copy, as long as this message exists
+        data: func() -> borrow<list<sample>>;
+    }
+
+    subscribe: func() -> stream<message>;
+
+    /// measure this many times, then all streams end
+    run: async func(count: u32);
+}
+
+world producer {
+    export source;
+}
+
+world consumer {
+    import source;
+}

@@ -61,6 +61,7 @@ ALL=("$STRICT" "$KEEP" "$ALTERNATE" "$KEEP $PROTECT" "$ALTERNATE $PROTECT" "--re
 SAFE=("$STRICT" "$STRICT $PROTECT" "$KEEP $PROTECT" "$ALTERNATE $PROTECT")
 WITHDRAW="--read-limit=4 --withdraw-leases"
 UNCHECKED="--check=off"
+TRUST="--handover=trust"
 LIMIT="--read-limit=2 --withdraw-leases"
 CHANGED="published data has changed"
 USED_UP="message 3: the subscriber used up the pool"
@@ -69,8 +70,9 @@ USED_UP="message 3: the subscriber used up the pool"
     passes pub-sub pub-sub/target/wasm32-wasip3/debug/combined.wasm "${ALL[@]}" "$WITHDRAW" &
     passes complex $EX/complex.wasm "${ALL[@]}" "$WITHDRAW" &
     # without `--check` the readers check the contents, as they do for unchecked data
-    passes typed $EX/typed.wasm "${ALL[@]}" "$WITHDRAW" "$UNCHECKED" &
+    passes typed $EX/typed.wasm "${ALL[@]}" "$WITHDRAW" "$UNCHECKED" "$TRUST" &
     passes topic $EX/topic.wasm "${ALL[@]}" "$UNCHECKED" &
+    passes message $EX/message.wasm "${ALL[@]}" &
     # these two check that the owner waits for all leases
     passes partition $EX/partition.wasm "${ALL[@]}" &
     passes pool $EX/pool-composed.wasm "${ALL[@]}" &
@@ -84,6 +86,12 @@ USED_UP="message 3: the subscriber used up the pool"
     fails boundary-alternate $EX/boundary.wasm "$ALTERNATE" "$CHANGED" &
     fails boundary-trap-strict examples/target/trap/wasm32-wasip3/debug/boundary.wasm "$STRICT" "memory fault" &
     fails boundary-trap-keep examples/target/trap/wasm32-wasip3/debug/boundary.wasm "$KEEP $PROTECT" "memory fault" &
+    # a block moves to a different component: the new owner doesn't see previous contents, and
+    # the former one can't change it
+    passes handover $EX/handover.wasm "${SAFE[@]}" &
+    fails handover-trust $EX/handover.wasm "$TRUST" "the callee sees previous contents" &
+    fails handover-keep $EX/handover.wasm "$KEEP" "the former owner has changed the contents" &
+    fails handover-alternate $EX/handover.wasm "$ALTERNATE" "the former owner has changed the contents" &
     # a subscriber which keeps everything
     passes limit $EX/limit-composed.wasm "$STRICT $LIMIT" "$KEEP $LIMIT" "$ALTERNATE $LIMIT" "$KEEP $PROTECT $LIMIT" &
     fails limit-no-limit $EX/limit-composed.wasm "--withdraw-leases" "$USED_UP" &
@@ -116,4 +124,4 @@ passed=$(grep -c '^ok' "$OUT/result")
 failed=$(grep -c '^FAILED' "$OUT/result")
 echo "$passed passed, $failed failed"
 # also notice a check which didn't report anything
-[ "$failed" = 0 ] && [ "$passed" = 197 ]
+[ "$failed" = 0 ] && [ "$passed" = 211 ]

@@ -1,0 +1,21 @@
+/// Blocks moving between two components which don't trust each other, without the help of the
+/// `shared_memory` option of wit-bindgen.
+package test:handover;
+
+interface peer {
+    use test:shm/exchange.{memory-block};
+
+    /// write this value to all bytes, but declare only the first ones as valid
+    fill: func(block: memory-block, value: u8, valid: u32) -> memory-block;
+
+    /// How many bytes aren't zero, looking at everything visible while writing? Doesn't change them.
+    count: func(block: memory-block) -> tuple<memory-block, u32>;
+}
+
+world callee {
+    export peer;
+}
+
+world caller {
+    import peer;
+}

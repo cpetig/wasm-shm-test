@@ -2,14 +2,15 @@
 //! All numbers are microseconds, the median of several batches.
 use std::hint::black_box;
 use std::time::{Duration, Instant};
-use test::bench::{plain, shared};
+use test::bench::{plain, raw, shared};
 use wasm_shm::flat::{self, Assign, Fill};
-use wasm_shm::{Address, AttachOptions, Buffer, MemoryArea, MemoryBlock};
+use wasm_shm::{Address, AttachOptions, Buffer, MemoryArea, MemoryBlock, Pool};
 
 wit_bindgen::generate!({
     path: "../wit",
     world: "app",
     shared_memory: ["test:bench/shared"],
+    with: { "test:shm/exchange": wasm_shm },
 });
 
 /// median duration of one call in µs
@@ -94,9 +95,9 @@ fn main() {
         let only = measure(|| drop(publish()));
         let read = measure(|| {
             let lease = publish();
-            let data = attach(&lease, AttachOptions::SHARED);
+            let data = lease.attach().unwrap().addr.take_handle() as *const u64;
             black_box(sum(unsafe { std::slice::from_raw_parts(data, count) }));
-            lease.detach(0);
+            lease.detach();
         });
         println!("{size:8} | {only:7.2} | {read:10.2}");
     }
@@ -141,5 +142,48 @@ fn main() {
         println!(
             "{size:8} | {numbers:19.2} | {numbers_shared:6.2} | {strings:22.2} | {strings_shared:6.2}"
         );
+    }
+
+    println!("call another component which returns list<u64>, and read it:");
+    println!("    size | canonical | shared, pool | borrowed | sum only");
+    for shift in [6, 12, 14, 16, 18, 20] {
+        let size = 1u32 << shift;
+        let count = size / 8;
+        let plain = measure(|| {
+            black_box(sum(&plain::numbers(count)));
+        });
+        let read = |view: flat::View<'_, flat::Vec<u64, u32>>| sum(view.as_slice().unwrap());
+        // only the callee writes to these buffers
+        let pool = Pool::new(size + 8);
+        let pooled = measure(|| {
+            let result = shared::numbers(count, &pool).unwrap();
+            black_box(result.read(read).unwrap());
+        });
+        let table = shared::Table::new(count);
+        let borrowed = measure(|| {
+            black_box(table.numbers().read(read).unwrap());
+        });
+        let values = vec![3u64; count as usize];
+        let only = measure(|| {
+            black_box(sum(black_box(&values)));
+        });
+        println!("{size:8} | {plain:9.2} | {pooled:12.2} | {borrowed:8.2} | {only:8.2}");
+    }
+
+    println!("an empty block moves to another component and back, both attach it for writing:");
+    println!("    size | written by nobody else | by both (the host clears it twice)");
+    for shift in [6, 12, 14, 16, 18, 20] {
+        let size = 1u32 << shift;
+        let mut block = Some(MemoryBlock::new(size));
+        let one = measure(|| {
+            block = Some(raw::touch(block.take().unwrap()));
+        });
+        let both = measure(|| {
+            let mine = block.take().unwrap();
+            attach(&mine, AttachOptions::WRITE);
+            mine.detach(0);
+            block = Some(raw::touch(mine));
+        });
+        println!("{size:8} | {one:22.2} | {both:10.2}");
     }
 }

@@ -5,6 +5,7 @@ interface plain {
     sum: func(values: list<u64>) -> u64;
     /// total length, each string is a separate allocation with the canonical ABI
     lengths: func(names: list<string>) -> u32;
+    numbers: func(count: u32) -> list<u64>;
 }
 
 /// the same functions, selected by the `shared_memory` option
@@ -12,14 +13,29 @@ interface shared {
     sum: func(values: list<u64>) -> u64;
     /// total length, each string is a separate allocation with the canonical ABI
     lengths: func(names: list<string>) -> u32;
+    numbers: func(count: u32) -> list<u64>;
+    /// a result which already exists
+    resource table {
+        constructor(count: u32);
+        numbers: func() -> borrow<list<u64>>;
+    }
+}
+
+/// the parts of `shared`, and a former owner of the memory
+interface raw {
+    use test:shm/exchange.{memory-block};
+    /// attach it for writing, and detach it without any contents
+    touch: func(block: memory-block) -> memory-block;
 }
 
 world callee {
     export plain;
     export shared;
+    export raw;
 }
 
 world app {
     import plain;
     import shared;
+    import raw;
 }
