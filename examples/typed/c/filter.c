@@ -8,10 +8,11 @@
 #define READINGS(name) filter_flat_list_test_typed_analysis_reading_##name
 #define SUMMARY(name) filter_flat_result_list_string_string_##name
 #define SAMPLES(name) filter_flat_list_f32_##name
+#define COUNT(name) filter_flat_list_u32_##name
 #define EVENTS(name) filter_flat_list_test_typed_analysis_event_##name
 typedef filter_flat_test_typed_analysis_event_t event_t;
 typedef filter_flat_test_typed_analysis_reading_t reading_t;
-typedef test_shm_exchange_borrow_memory_block_t buffer_t;
+typedef test_shm_exchange_own_memory_block_t buffer_t;
 
 // not accessible, the caller sent invalid data, or a lack of resources
 static void check(filter_shm_status_t status) {
@@ -85,6 +86,7 @@ void exports_test_typed_analysis_summarize(READINGS(borrow_t) argument, float th
   const READINGS(t) *readings;
   check(READINGS(read)(argument, &reader, &readings));
   struct summary_context context = { READINGS(data)(readings), readings->len, threshold };
+  SUMMARY(owned_t) result;
   const reading_t *empty = NULL;
   for (uint32_t i = 0; i < context.count && empty == NULL; ++i) {
     if (context.readings[i].samples.len == 0) {
@@ -92,13 +94,13 @@ void exports_test_typed_analysis_summarize(READINGS(borrow_t) argument, float th
     }
   }
   if (empty != NULL) {
-    check(SUMMARY(fill)(result_buffer, fill_error, (void *) empty, ret));
+    check(SUMMARY(fill)(result_buffer, fill_error, (void *) empty, &result));
   } else {
-    check(SUMMARY(fill)(result_buffer, fill_summary, &context, ret));
+    check(SUMMARY(fill)(result_buffer, fill_summary, &context, &result));
   }
+  SUMMARY(return)(result, ret);
   filter_shm_close(&reader);
   READINGS(drop_borrow)(argument);
-  test_shm_exchange_memory_block_drop_borrow(result_buffer);
 }
 
 uint32_t exports_test_typed_analysis_count(READINGS(borrow_t) argument) {
@@ -132,17 +134,17 @@ static bool fill_ramp(filter_shm_writer_t *w, SAMPLES(t) *list, void *context) {
 filter_callback_code_t exports_test_typed_analysis_ramp(uint32_t count, float step, buffer_t result_buffer) {
   exports_test_typed_analysis_returned_t ret;
   test_shm_exchange_block_layout_t layout;
-  test_shm_exchange_method_memory_block_layout(result_buffer, &layout);
-  // the size is known: this function insists on the buffer of the caller
+  test_shm_exchange_method_memory_block_layout(test_shm_exchange_borrow_memory_block(result_buffer), &layout);
+  // the size is known, so ask the caller for a larger buffer instead of creating one
   uint32_t required = 8 + 4 * count;
   if (layout.size < required) {
-    ret.tag = TEST_SHM_EXCHANGE_RETURNED_OVERFLOW;
-    ret.val.overflow = required;
+    filter_shm_overflow(result_buffer, required, &ret);
   } else {
     struct ramp_context context = { count, step };
-    check(SAMPLES(fill)(result_buffer, fill_ramp, &context, &ret));
+    SAMPLES(owned_t) result;
+    check(SAMPLES(fill)(result_buffer, fill_ramp, &context, &result));
+    SAMPLES(return)(result, &ret);
   }
-  test_shm_exchange_memory_block_drop_borrow(result_buffer);
   exports_test_typed_analysis_ramp_return(ret);
   return FILTER_CALLBACK_CODE_EXIT;
 }
@@ -182,10 +184,11 @@ void exports_test_typed_analysis_sums(TABLES(borrow_t) argument, buffer_t result
   filter_shm_reader_t reader;
   const TABLES(t) *tables;
   check(TABLES(read)(argument, &reader, &tables));
-  check(SUMS(fill)(result_buffer, fill_sums, (void *) tables, ret));
+  SUMS(owned_t) result;
+  check(SUMS(fill)(result_buffer, fill_sums, (void *) tables, &result));
+  SUMS(return)(result, ret);
   filter_shm_close(&reader);
   TABLES(drop_borrow)(argument);
-  test_shm_exchange_memory_block_drop_borrow(result_buffer);
 }
 
 void exports_test_typed_analysis_pause(bool active) {
@@ -258,14 +261,16 @@ static bool fill_events(filter_shm_writer_t *w, EVENTS(t) *list, void *context) 
 }
 
 static filter_callback_code_t finish_watch(struct watch_task *task, bool cancelled) {
-  exports_test_typed_analysis_returned_t ret;
-  if (!cancelled) {
-    check(EVENTS(fill)(task->result_buffer, fill_events, task, &ret));
+  EVENTS(owned_t) result = { 0 };
+  if (cancelled) {
+    // it belongs to this call
+    test_shm_exchange_memory_block_drop_own(task->result_buffer);
+  } else {
+    check(EVENTS(fill)(task->result_buffer, fill_events, task, &result));
   }
   filter_shm_close(&task->reader);
   // everything borrowed has to be dropped before the call ends
   SAMPLES(drop_borrow)(task->argument);
-  test_shm_exchange_memory_block_drop_borrow(task->result_buffer);
   exports_test_typed_analysis_future_f32_drop_readable(task->future);
   if (task->set != 0) {
     filter_waitable_set_drop(task->set);
@@ -274,7 +279,8 @@ static filter_callback_code_t finish_watch(struct watch_task *task, bool cancell
   if (cancelled) {
     filter_task_cancel();
   } else {
-    exports_test_typed_analysis_watch_return(ret);
+    // no overflow is possible, as the caller can't repeat the call with the same future
+    exports_test_typed_analysis_watch_return(EVENTS(into_memory_block)(result));
   }
   return FILTER_CALLBACK_CODE_EXIT;
 }
@@ -310,14 +316,14 @@ filter_callback_code_t exports_test_typed_analysis_watch_callback(filter_event_t
   return finish_watch(task, cancelled);
 }
 
-#define STREAM(name) exports_test_typed_analysis_stream_own_memory_block_##name
-#define FUTURE(name) exports_test_typed_analysis_future_own_memory_block_##name
-typedef exports_test_typed_analysis_tuple2_stream_own_memory_block_option_future_own_memory_block_t parts_t;
+#define STREAM(name) exports_test_typed_analysis_stream_own_lease_##name
+#define FUTURE(name) exports_test_typed_analysis_future_own_lease_##name
+typedef exports_test_typed_analysis_tuple2_stream_own_lease_option_future_own_lease_t parts_t;
 
 struct gather_task {
   parts_t parts;
   bool end_of_stream;
-  exports_test_typed_analysis_own_memory_block_t block; // of the pending read
+  exports_test_typed_analysis_own_lease_t block; // of the pending read
   char text[256];
   size_t len;
   buffer_t result_buffer;
@@ -334,7 +340,7 @@ static void gather_received(struct gather_task *task, filter_waitable_status_t s
   filter_waitable_state_t state = FILTER_WAITABLE_STATE(status);
   bool received = task->end_of_stream ? state == FILTER_WAITABLE_COMPLETED : FILTER_WAITABLE_COUNT(status) > 0;
   if (received) {
-    filter_flat_string_block_t block = filter_flat_string_from_memory_block(task->block);
+    filter_flat_string_block_t block = filter_flat_string_from_lease(task->block);
     filter_shm_reader_t reader;
     const filter_flat_string_t *word;
     check(filter_flat_string_read(filter_flat_string_borrow(block), &reader, &word));
@@ -366,7 +372,6 @@ static bool fill_gathered(filter_shm_writer_t *w, filter_flat_string_t *text, vo
 }
 
 static void gather_free(struct gather_task *task) {
-  test_shm_exchange_memory_block_drop_borrow(task->result_buffer);
   if (task->set != 0) {
     filter_waitable_set_drop(task->set);
   }
@@ -389,10 +394,10 @@ static filter_callback_code_t gather_continue(struct gather_task *task) {
     }
     gather_received(task, status);
   }
-  exports_test_typed_analysis_returned_t ret;
-  check(filter_flat_string_fill(task->result_buffer, fill_gathered, task, &ret));
+  filter_flat_string_owned_t result;
+  check(filter_flat_string_fill(task->result_buffer, fill_gathered, task, &result));
   gather_free(task);
-  exports_test_typed_analysis_gather_return(ret);
+  exports_test_typed_analysis_gather_return(filter_flat_string_into_memory_block(result));
   return FILTER_CALLBACK_CODE_EXIT;
 }
 
@@ -423,6 +428,7 @@ filter_callback_code_t exports_test_typed_analysis_gather_callback(filter_event_
   if (task->parts.f1.is_some) {
     FUTURE(drop_readable)(task->parts.f1.val);
   }
+  test_shm_exchange_memory_block_drop_own(task->result_buffer);
   gather_free(task);
   filter_task_cancel();
   return FILTER_CALLBACK_CODE_EXIT;
@@ -430,14 +436,14 @@ filter_callback_code_t exports_test_typed_analysis_gather_callback(filter_event_
 
 struct delayed_task {
   FUTURE(writer_t) writer;
-  exports_test_typed_analysis_own_memory_block_t block;
+  exports_test_typed_analysis_own_lease_t block;
   filter_waitable_set_t set;
 };
 
 static filter_callback_code_t finish_delayed(struct delayed_task *task, filter_waitable_status_t status) {
   if (FILTER_WAITABLE_STATE(status) != FILTER_WAITABLE_COMPLETED) {
     // the caller isn't interested, so the block still belongs to this component
-    test_shm_exchange_memory_block_drop_own(task->block);
+    test_shm_exchange_lease_drop_own(task->block);
   }
   FUTURE(drop_writable)(task->writer);
   if (task->set != 0) {
@@ -454,12 +460,12 @@ filter_callback_code_t exports_test_typed_analysis_delayed(filter_flat_string_bo
   }
   filter_shm_reader_t reader;
   const filter_flat_string_t *string;
-  exports_test_typed_analysis_tuple2_u32_future_own_memory_block_t ret;
+  exports_test_typed_analysis_tuple2_u32_future_own_lease_t ret;
   check(filter_flat_string_read(text, &reader, &string));
   ret.f0 = string->len;
   filter_shm_close(&reader);
   // stays leased after the end of this call
-  task->block = filter_flat_string_into_memory_block(filter_flat_string_clone(text));
+  task->block = filter_flat_string_into_lease(filter_flat_string_clone(text));
   filter_flat_string_drop_borrow(text);
   ret.f1 = FUTURE(new)(&task->writer);
   exports_test_typed_analysis_delayed_return(ret);
@@ -485,9 +491,22 @@ filter_callback_code_t exports_test_typed_analysis_delayed_callback(filter_event
 struct exports_test_typed_analysis_accumulator_t {
   float *all;
   size_t len;
-  bool has_latest;
   SAMPLES(block_t) latest;
+  // the result of the next call of `previous-count`
+  COUNT(owned_t) prepared;
 };
+
+static bool fill_empty(filter_shm_writer_t *w, SAMPLES(t) *list, void *context) {
+  (void) w, (void) list, (void) context;
+  return true; // new values are empty
+}
+
+static bool fill_count(filter_shm_writer_t *w, COUNT(t) *list, void *context) {
+  const exports_test_typed_analysis_accumulator_t *self =
+      (const exports_test_typed_analysis_accumulator_t *) context;
+  uint32_t count = (uint32_t) self->len;
+  return COUNT(copy)(w, list, &count, 1);
+}
 
 static void append(exports_test_typed_analysis_accumulator_t *self, SAMPLES(borrow_t) argument) {
   filter_shm_reader_t reader;
@@ -512,24 +531,26 @@ exports_test_typed_analysis_own_accumulator_t exports_test_typed_analysis_constr
   }
   append(self, start);
   SAMPLES(drop_borrow)(start);
+  SAMPLES(owned_t) empty;
+  check(SAMPLES(fill)(test_shm_exchange_constructor_memory_block(16), fill_empty, NULL, &empty));
+  check(SAMPLES(lease)(empty, &self->latest));
+  // the lease keeps the memory
+  SAMPLES(drop_owned)(empty);
+  check(COUNT(fill)(test_shm_exchange_constructor_memory_block(16), fill_count, self, &self->prepared));
   return exports_test_typed_analysis_accumulator_new(self);
 }
 
 void exports_test_typed_analysis_accumulator_destructor(exports_test_typed_analysis_accumulator_t *self) {
-  if (self->has_latest) {
-    SAMPLES(drop)(self->latest);
-  }
+  SAMPLES(drop)(self->latest);
+  COUNT(drop_owned)(self->prepared);
   free(self->all);
   free(self);
 }
 
 void exports_test_typed_analysis_method_accumulator_add(exports_test_typed_analysis_accumulator_t *self, SAMPLES(borrow_t) argument) {
   // keeps the storage of the caller leased, there is no copy of the contents
-  if (self->has_latest) {
-    SAMPLES(drop)(self->latest);
-  }
+  SAMPLES(drop)(self->latest);
   self->latest = SAMPLES(clone)(argument);
-  self->has_latest = true;
   append(self, argument);
   SAMPLES(drop_borrow)(argument);
 }
@@ -541,23 +562,19 @@ static bool fill_all(filter_shm_writer_t *w, SAMPLES(t) *list, void *context) {
 }
 
 void exports_test_typed_analysis_method_accumulator_samples(exports_test_typed_analysis_accumulator_t *self, buffer_t result_buffer, exports_test_typed_analysis_returned_t *ret) {
-  check(SAMPLES(fill)(result_buffer, fill_all, self, ret));
-  test_shm_exchange_memory_block_drop_borrow(result_buffer);
+  SAMPLES(owned_t) result;
+  check(SAMPLES(fill)(result_buffer, fill_all, self, &result));
+  SAMPLES(return)(result, ret);
 }
 
-static bool fill_empty(filter_shm_writer_t *w, SAMPLES(t) *list, void *context) {
-  (void) w, (void) list, (void) context;
-  return true; // new values are empty
+exports_test_typed_analysis_own_lease_t exports_test_typed_analysis_method_accumulator_latest(exports_test_typed_analysis_accumulator_t *self) {
+  return SAMPLES(into_lease)(SAMPLES(clone)(SAMPLES(borrow)(self->latest)));
 }
 
-void exports_test_typed_analysis_method_accumulator_latest(exports_test_typed_analysis_accumulator_t *self, buffer_t result_buffer, exports_test_typed_analysis_returned_t *ret) {
-  if (self->has_latest) {
-    // ignores the buffer of the caller
-    SAMPLES(forward)(SAMPLES(clone)(SAMPLES(borrow)(self->latest)), ret);
-  } else {
-    check(SAMPLES(fill)(result_buffer, fill_empty, NULL, ret));
-  }
-  test_shm_exchange_memory_block_drop_borrow(result_buffer);
+void exports_test_typed_analysis_method_accumulator_previous_count(exports_test_typed_analysis_accumulator_t *self, buffer_t result_buffer, exports_test_typed_analysis_returned_t *ret) {
+  COUNT(return)(self->prepared, ret);
+  // keeps the buffer of this call for the next one
+  check(COUNT(fill)(result_buffer, fill_count, self, &self->prepared));
 }
 
 static bool fill_joined(filter_shm_writer_t *w, filter_flat_string_t *text, void *context) {
@@ -575,12 +592,13 @@ static bool fill_joined(filter_shm_writer_t *w, filter_flat_string_t *text, void
 }
 
 // the function which doesn't belong to an interface
-void exports_filter_join(filter_flat_list_string_borrow_t argument, filter_borrow_memory_block_t result_buffer, filter_returned_t *ret) {
+void exports_filter_join(filter_flat_list_string_borrow_t argument, filter_own_memory_block_t result_buffer, filter_returned_t *ret) {
   filter_shm_reader_t reader;
   const filter_flat_list_string_t *words;
   check(filter_flat_list_string_read(argument, &reader, &words));
-  check(filter_flat_string_fill(result_buffer, fill_joined, (void *) words, ret));
+  filter_flat_string_owned_t result;
+  check(filter_flat_string_fill(result_buffer, fill_joined, (void *) words, &result));
+  filter_flat_string_return(result, ret);
   filter_shm_close(&reader);
   filter_flat_list_string_drop_borrow(argument);
-  test_shm_exchange_memory_block_drop_borrow(result_buffer);
 }

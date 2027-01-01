@@ -40,7 +40,7 @@ wit::Task<uint32_t> Merge(Stream<Message> more) {
     // the subscribers would refuse invalid data, but there is no need to bother them
     if (!block->Read().has_value())
       continue;
-    check(co_await topic->Forward(std::move(*block)));
+    co_await topic->Forward(std::move(*block));
     ++count;
   }
   co_return count;

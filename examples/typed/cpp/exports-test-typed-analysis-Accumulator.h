@@ -2,7 +2,6 @@
 #pragma once
 #include "wit.h"
 #include "wit_shm.h"
-#include <optional>
 #include <vector>
 
 namespace exports {
@@ -11,10 +10,13 @@ namespace typed {
 namespace analysis {
 class Accumulator : public wit::ResourceExportBase<Accumulator> {
   using Samples_ = wit::flat::List<float>;
+  using Count_ = wit::flat::List<uint32_t>;
   // an address with the symmetric ABI, otherwise an index
   using handle_t = wit::ResourceExportBase<Accumulator>::handle_t;
   std::vector<float> all_;
-  std::optional<::test::shm::exchange::Block<Samples_>> latest_;
+  ::test::shm::exchange::Block<Samples_> latest_;
+  // the result of the next call of `PreviousCount`
+  ::test::shm::exchange::Owned<Count_> prepared_;
 
 public:
   static void Dtor(Accumulator *self);
@@ -25,8 +27,9 @@ public:
   void Add(::test::shm::exchange::Input<Samples_> samples);
   std::expected<::test::shm::exchange::Reply<Samples_>, wit::shm::CallError>
   Samples(::test::shm::exchange::Output<Samples_> result);
-  std::expected<::test::shm::exchange::Reply<Samples_>, wit::shm::CallError>
-  Latest(::test::shm::exchange::Output<Samples_> result);
+  ::test::shm::exchange::Block<Samples_> Latest();
+  std::expected<::test::shm::exchange::Reply<Count_>, wit::shm::CallError>
+  PreviousCount(::test::shm::exchange::Output<Count_> result);
   static handle_t ResourceNew(Accumulator *self);
   static Accumulator *ResourceRep(handle_t id);
   static void ResourceDrop(handle_t id);

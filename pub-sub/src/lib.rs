@@ -63,13 +63,14 @@ struct MyMemory {
     read_consumed: AtomicU32,
     locks: Locks,
     shared: AtomicBool,
-    // rights of every handle (and clone) of this block: false for read-only partitions
-    // and leases
-    writable: bool,
     kind: Kind,
     // ranges (start, size) of the live partitions handed out from this block
     partitions: Mutex<Vec<(u32, u32)>>,
 }
+
+/// Shared read access, the type makes sure that nobody can write to it
+#[cfg(feature = "symmetric")]
+struct MyLease(Arc<MyMemory>);
 
 /// Offering one message to a subscriber, the result is false if there is no reader any more
 #[cfg(not(feature = "symmetric"))]
@@ -87,8 +88,8 @@ struct QueueState {
     /// (fields are dropped in this order).
     sending: Option<(u64, Sending)>,
     /// `None` if the subscriber is gone. Boxed, because `sending` contains its address.
-    writer: Option<Box<StreamWriter<MemoryBlock>>>,
-    waiting: VecDeque<(u64, MemoryBlock)>,
+    writer: Option<Box<StreamWriter<Lease>>>,
+    waiting: VecDeque<(u64, Lease)>,
     limit: usize,
     /// is there a task?
     active: bool,
@@ -97,7 +98,7 @@ struct QueueState {
 }
 
 impl Queue {
-    fn new(writer: StreamWriter<MemoryBlock>, limit: u32) -> Arc<Self> {
+    fn new(writer: StreamWriter<Lease>, limit: u32) -> Arc<Self> {
         Arc::new(Queue(Mutex::new(QueueState {
             sending: None,
             writer: Some(Box::new(writer)),
@@ -109,7 +110,7 @@ impl Queue {
     }
 
     /// false if the subscriber is gone
-    fn push(self: &Arc<Self>, number: u64, message: MemoryBlock) -> bool {
+    fn push(self: &Arc<Self>, number: u64, message: Lease) -> bool {
         let mut state = self.0.lock().unwrap();
         if state.writer.is_none() {
             return false;
@@ -158,7 +159,7 @@ impl Queue {
             let mut state = self.0.lock().unwrap();
             let next = state.sending.take().or_else(|| {
                 let (number, message) = state.waiting.pop_front()?;
-                let writer: *mut StreamWriter<MemoryBlock> = &mut **state.writer.as_mut()?;
+                let writer: *mut StreamWriter<Lease> = &mut **state.writer.as_mut()?;
                 // Safety: the box isn't touched before `sending` is gone, see `QueueState`
                 let writer = unsafe { &mut *writer };
                 let send = async move { writer.write_one(message).await.is_none() };
@@ -228,8 +229,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32};
 use wit_bindgen::rt::EventGenerator;
 
 #[cfg(feature = "symmetric")]
-use exchange::{Address, BlockLayout, Bytes, GuestMemoryBlock as _, MemoryArea};
-use exchange::{AttachOptions, Error, MemoryBlock};
+use exchange::{
+    Address, AttachOptions, BlockLayout, Bytes, GuestLease as _, GuestMemoryBlock as _, MemoryArea,
+};
+use exchange::{Error, Lease, MemoryBlock};
 #[cfg(feature = "symmetric")]
 use exports::test::shm::exchange;
 use exports::test::shm::pub_sub;
@@ -240,6 +243,7 @@ use wit_bindgen::StreamWriter;
 #[cfg(feature = "symmetric")]
 impl exchange::Guest for SharedImpl {
     type MemoryBlock = Arc<MyMemory>;
+    type Lease = MyLease;
     type Address = Dummy;
 }
 
@@ -259,13 +263,7 @@ fn storage_layout(size: u32) -> std::alloc::Layout {
 
 #[cfg(feature = "symmetric")]
 impl MyMemory {
-    fn with(
-        address: *mut u8,
-        capacity: u32,
-        writable: bool,
-        locks: Locks,
-        kind: Kind,
-    ) -> Arc<Self> {
+    fn with(address: *mut u8, capacity: u32, locks: Locks, kind: Kind) -> Arc<Self> {
         Arc::new(MyMemory {
             address,
             capacity,
@@ -273,7 +271,6 @@ impl MyMemory {
             locks,
             read_consumed: AtomicU32::new(0),
             shared: AtomicBool::new(false),
-            writable,
             kind,
             partitions: Mutex::new(Vec::new()),
         })
@@ -285,12 +282,18 @@ impl MyMemory {
         if address.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
-        MyMemory::with(address, size, true, Default::default(), Kind::Root)
+        MyMemory::with(address, size, Default::default(), Kind::Root)
     }
 
-    /// false if a part of the range is locked in a conflicting way
-    fn lock(&self, owner: *const MyMemory, size: u32, write: bool) -> bool {
-        let start = self.address as usize;
+    /// False if the range is locked in a conflicting way, or if there is a partition: these are
+    /// exclusive
+    fn lock_range(&self, owner: *const MyMemory, start: u32, size: u32, write: bool) -> bool {
+        // not released before the end, see `create-partition`
+        let partitions = self.partitions.lock().unwrap();
+        if !partitions.is_empty() {
+            return false;
+        }
+        let start = self.address as usize + start as usize;
         let end = start + size as usize;
         let mut locks = self.locks.ranges.lock().unwrap();
         if locks
@@ -312,6 +315,10 @@ impl MyMemory {
         true
     }
 
+    fn lock(&self, owner: *const MyMemory, write: bool) -> bool {
+        self.lock_range(owner, 0, self.capacity, write)
+    }
+
     /// release the last lock of this owner, returns whether it was for writing
     fn unlock(&self, owner: *const MyMemory) -> Option<bool> {
         let mut locks = self.locks.ranges.lock().unwrap();
@@ -320,6 +327,91 @@ impl MyMemory {
         drop(locks);
         self.locks.notify();
         Some(write)
+    }
+
+    fn is_used(&self, start: u32, size: u32) -> bool {
+        let start = self.address as usize + start as usize;
+        let end = start + size as usize;
+        let locks = self.locks.ranges.lock().unwrap();
+        locks.iter().any(|l| l.start < end && start < l.end)
+    }
+
+    /// Lease a part of the valid bytes
+    fn new_lease(parent: &Arc<Self>, start: u32, size: u32) -> Result<Lease, Error> {
+        if size == 0 {
+            return Err(Error::Empty);
+        }
+        let lease = MyMemory::with(
+            unsafe { parent.address.add(start as usize) },
+            size,
+            Clone::clone(&parent.locks),
+            Kind::Lease(Clone::clone(parent)),
+        );
+        // all of it is valid and can be read any number of times
+        lease.written.store(size, Ordering::Relaxed);
+        lease.shared.store(true, Ordering::Relaxed);
+        if !parent.lock_range(Arc::as_ptr(&lease), start, size, false) {
+            return Err(Error::Busy);
+        }
+        Ok(Lease::new(MyLease(lease)))
+    }
+
+    // the common part of both types of handles
+
+    fn attach_read(self: &Arc<Self>) -> Result<MemoryArea, Error> {
+        if !self.lock(Arc::as_ptr(self), false) {
+            return Err(Error::Busy);
+        }
+        let written = self.written.load(Ordering::Relaxed);
+        if written == 0 {
+            self.unlock(Arc::as_ptr(self));
+            return Err(Error::Empty);
+        }
+        let shared = self.shared.load(Ordering::Relaxed);
+        let consumed = if shared {
+            self.read_consumed.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        Ok(MemoryArea {
+            addr: unsafe { Address::from_handle(self.address as usize + consumed as usize) },
+            size: written - consumed,
+        })
+    }
+
+    fn is_checked(&self, schema: &[u8]) -> bool {
+        let (start, size) = (self.address as usize, self.written.load(Ordering::Relaxed));
+        (self.locks.checked.lock().unwrap().iter())
+            .any(|c| c.0 == start && c.1 == size && c.2 == schema)
+    }
+
+    fn layout(&self) -> BlockLayout {
+        BlockLayout {
+            size: self.capacity,
+            valid: self.written.load(Ordering::Relaxed),
+            // nothing gets mapped
+            prefer_attach: true,
+            alignment: 1 << (self.address as usize).trailing_zeros().min(3),
+        }
+    }
+
+    fn read(self: &Arc<Self>, dest: MemoryArea) -> Result<(), Error> {
+        // first of all, because dropping the address would free the memory of the caller
+        let to = dest.addr.take_handle() as *mut u8;
+        if !self.lock(Arc::as_ptr(self), false) {
+            return Err(Error::Busy);
+        }
+        let valid = self.written.load(Ordering::Relaxed);
+        let result = match valid {
+            0 => Err(Error::Empty),
+            _ if dest.size < valid => Err(Error::WrongSize),
+            _ => {
+                unsafe { std::ptr::copy_nonoverlapping(self.address, to, valid as usize) };
+                Ok(())
+            }
+        };
+        self.unlock(Arc::as_ptr(self));
+        result
     }
 }
 
@@ -361,37 +453,22 @@ impl exchange::GuestMemoryBlock for Arc<MyMemory> {
         MyMemory::new(size)
     }
     fn attach(&self, opt: AttachOptions) -> Result<MemoryArea, Error> {
-        if opt & AttachOptions::WRITE == AttachOptions::WRITE {
-            if !self.writable {
-                return Err(Error::ReadOnly);
-            }
-            if !self.lock(Arc::as_ptr(self), self.capacity, true) {
-                return Err(Error::Busy);
-            }
-            self.shared.store(
-                opt & AttachOptions::SHARED == AttachOptions::SHARED,
-                Ordering::Relaxed,
-            );
-            self.written.store(0, Ordering::Release);
-            Ok(MemoryArea {
-                addr: unsafe { Address::from_handle(self.address as usize) },
-                size: self.capacity,
-            })
-        } else {
-            if !self.lock(Arc::as_ptr(self), self.capacity, false) {
-                return Err(Error::Busy);
-            }
-            let shared = self.shared.load(Ordering::Relaxed);
-            let consumed = if shared {
-                self.read_consumed.load(Ordering::Relaxed)
-            } else {
-                0
-            };
-            Ok(MemoryArea {
-                addr: unsafe { Address::from_handle(self.address as usize + consumed as usize) },
-                size: self.written.load(Ordering::Relaxed) - consumed,
-            })
+        if opt & AttachOptions::WRITE != AttachOptions::WRITE {
+            return self.attach_read();
         }
+        if !self.lock(Arc::as_ptr(self), true) {
+            return Err(Error::Busy);
+        }
+        self.shared.store(
+            opt & AttachOptions::SHARED == AttachOptions::SHARED,
+            Ordering::Relaxed,
+        );
+        self.written.store(0, Ordering::Release);
+        self.read_consumed.store(0, Ordering::Relaxed);
+        Ok(MemoryArea {
+            addr: unsafe { Address::from_handle(self.address as usize) },
+            size: self.capacity,
+        })
     }
     fn detach(&self, consumed: Bytes) {
         let write = self
@@ -435,9 +512,18 @@ impl exchange::GuestMemoryBlock for Arc<MyMemory> {
         valid.then_some(()).ok_or(Error::Invalid)
     }
     fn is_checked(&self, schema: Vec<u8>) -> bool {
-        let (start, size) = (self.address as usize, self.written.load(Ordering::Relaxed));
-        (self.locks.checked.lock().unwrap().iter())
-            .any(|c| c.0 == start && c.1 == size && c.2 == schema)
+        MyMemory::is_checked(self, &schema)
+    }
+    fn clear(&self) -> Result<(), Error> {
+        // also checks that nobody else uses it
+        if !self.lock(Arc::as_ptr(self), true) {
+            return Err(Error::Busy);
+        }
+        // All of the memory belongs to one process, so there is nobody to hide it from
+        self.written.store(0, Ordering::Release);
+        self.read_consumed.store(0, Ordering::Relaxed);
+        self.unlock(Arc::as_ptr(self));
+        Ok(())
     }
     fn minimum_size(&self) -> Bytes {
         0
@@ -448,20 +534,7 @@ impl exchange::GuestMemoryBlock for Arc<MyMemory> {
     fn add_storage(_buffer: MemoryArea) -> Result<(), Error> {
         todo!()
     }
-    fn clone(&self) -> MemoryBlock {
-        // shares the Arc, so rights and attach state are shared with the clone
-        MemoryBlock::new(Clone::clone(self))
-    }
-    fn create_partition(
-        &self,
-        start: Bytes,
-        size: Bytes,
-        mode: AttachOptions,
-    ) -> Result<MemoryBlock, Error> {
-        let write = mode & AttachOptions::WRITE == AttachOptions::WRITE;
-        if write && !self.writable {
-            return Err(Error::ReadOnly);
-        }
+    fn create_partition(&self, start: Bytes, size: Bytes) -> Result<MemoryBlock, Error> {
         let end = start as u64 + size as u64;
         if size == 0 || end > self.capacity as u64 {
             return Err(Error::OutOfRange);
@@ -471,13 +544,16 @@ impl exchange::GuestMemoryBlock for Arc<MyMemory> {
         if list.iter().any(|&(s, n)| start < s + n && s < end as u32) {
             return Err(Error::Overlap);
         }
+        // exclusive: neither attached nor leased
+        if self.is_used(start, size) {
+            return Err(Error::Busy);
+        }
         list.push((start, size));
         drop(list);
         let address = unsafe { self.address.add(start as usize) };
         let partition = MyMemory::with(
             address,
             size,
-            write,
             Clone::clone(&self.locks),
             Kind::Partition(Clone::clone(self), start),
         );
@@ -494,12 +570,7 @@ impl exchange::GuestMemoryBlock for Arc<MyMemory> {
             let event = {
                 // locked during the check, so that nothing gets missed
                 let mut waiting = self.locks.waiting.lock().unwrap();
-                let start = self.address as usize;
-                let end = start + self.capacity as usize;
-                let locks = self.locks.ranges.lock().unwrap();
-                if self.partitions.lock().unwrap().is_empty()
-                    && !locks.iter().any(|l| l.start < end && start < l.end)
-                {
+                if self.partitions.lock().unwrap().is_empty() && !self.is_used(0, self.capacity) {
                     return;
                 }
                 let event = EventGenerator::new();
@@ -510,62 +581,73 @@ impl exchange::GuestMemoryBlock for Arc<MyMemory> {
             wit_bindgen::rt::async_support::wait_on(event).await;
         }
     }
-    fn lease(&self) -> Result<MemoryBlock, Error> {
+    fn lease(&self) -> Result<Lease, Error> {
         // `written` is reset by attaching for write, so check this first
-        if !self.lock(Arc::as_ptr(self), 1, false) {
+        if !self.lock(Arc::as_ptr(self), false) {
             return Err(Error::Busy);
         }
-        let size = self.written.load(Ordering::Relaxed);
+        let lease = MyMemory::new_lease(self, 0, self.written.load(Ordering::Relaxed));
         self.unlock(Arc::as_ptr(self));
-        if size == 0 {
-            return Err(Error::Empty);
-        }
-        let lease = MyMemory::with(
-            self.address,
-            size,
-            false,
-            Clone::clone(&self.locks),
-            Kind::Lease(Clone::clone(self)),
-        );
-        // all of it is valid and can be read any number of times
-        lease.written.store(size, Ordering::Relaxed);
-        lease.shared.store(true, Ordering::Relaxed);
-        if !self.lock(Arc::as_ptr(&lease), size, false) {
-            return Err(Error::Busy);
-        }
-        Ok(MemoryBlock::new(lease))
+        lease
     }
     fn layout(&self) -> BlockLayout {
-        BlockLayout {
-            size: self.capacity,
-            valid: self.written.load(Ordering::Relaxed),
-            // nothing gets mapped
-            prefer_attach: true,
-            alignment: 1 << (self.address as usize).trailing_zeros().min(3),
-        }
+        MyMemory::layout(self)
     }
     fn read(&self, dest: MemoryArea) -> Result<(), Error> {
-        // first of all, because dropping the address would free the memory of the caller
-        let to = dest.addr.take_handle() as *mut u8;
-        if !self.lock(Arc::as_ptr(self), self.capacity, false) {
-            return Err(Error::Busy);
+        MyMemory::read(self, dest)
+    }
+}
+
+#[cfg(feature = "symmetric")]
+impl exchange::GuestLease for MyLease {
+    fn clone(&self) -> Lease {
+        // the same lease, natively it doesn't matter who detaches
+        Lease::new(MyLease(Clone::clone(&self.0)))
+    }
+    fn attach(&self) -> Result<MemoryArea, Error> {
+        self.0.attach_read()
+    }
+    fn detach(&self) {
+        let attached = self.0.unlock(Arc::as_ptr(&self.0));
+        attached.expect("detach without attach");
+    }
+    fn read(&self, dest: MemoryArea) -> Result<(), Error> {
+        MyMemory::read(&self.0, dest)
+    }
+    fn create_partition(&self, start: Bytes, size: Bytes) -> Result<Lease, Error> {
+        if size == 0 || start as u64 + size as u64 > self.0.capacity as u64 {
+            return Err(Error::OutOfRange);
         }
-        let valid = self.written.load(Ordering::Relaxed);
-        if dest.size < valid {
-            self.unlock(Arc::as_ptr(self));
-            return Err(Error::WrongSize);
-        }
-        unsafe { std::ptr::copy_nonoverlapping(self.address, to, valid as usize) };
-        self.unlock(Arc::as_ptr(self));
-        Ok(())
+        MyMemory::new_lease(&self.0, start, size)
+    }
+    fn is_checked(&self, schema: Vec<u8>) -> bool {
+        MyMemory::is_checked(&self.0, &schema)
+    }
+    fn minimum_size(&self) -> Bytes {
+        0
+    }
+    fn layout(&self) -> BlockLayout {
+        MyMemory::layout(&self.0)
     }
 }
 
 impl MyPublisher {
-    fn subscribe(&self, queue: u32) -> wit_bindgen::StreamReader<MemoryBlock> {
-        let (writer, reader) = wit_stream::new::<MemoryBlock>();
+    fn subscribe(&self, queue: u32) -> wit_bindgen::StreamReader<Lease> {
+        let (writer, reader) = wit_stream::new::<Lease>();
         (self.subscribers.lock().unwrap()).push(Queue::new(writer, queue));
         reader
+    }
+
+    fn send(&self, lease: Lease) {
+        let number = self.published.fetch_add(1, Ordering::Relaxed);
+        let queues = self.subscribers.lock().unwrap().clone();
+        let mut gone = Vec::new();
+        for queue in queues {
+            if !queue.push(number, lease_clone(&lease)) {
+                gone.push(queue);
+            }
+        }
+        (self.subscribers.lock().unwrap()).retain(|q| !gone.iter().any(|g| Arc::ptr_eq(g, q)));
     }
 
     /// Remove the oldest unread message from all queues, false if there is none
@@ -582,7 +664,7 @@ impl MyPublisher {
 }
 
 impl pub_sub::GuestSubscriber for Arc<MyPublisher> {
-    fn get_stream(&self, queue: u32) -> wit_bindgen::StreamReader<MemoryBlock> {
+    fn get_stream(&self, queue: u32) -> wit_bindgen::StreamReader<Lease> {
         self.subscribe(queue)
     }
 
@@ -608,11 +690,11 @@ fn mem(block: &MemoryBlock) -> &MemoryType {
     block
 }
 
-fn mem_clone(obj: &MemoryBlock) -> MemoryBlock {
+fn lease_clone(lease: &Lease) -> Lease {
     #[cfg(feature = "symmetric")]
-    let res = MemoryBlock::new(Clone::clone(mem(obj)));
+    let res = lease.get::<MyLease>().clone();
     #[cfg(feature = "canonical")]
-    let res = MemoryType::clone(obj);
+    let res = Lease::clone(lease);
     res
 }
 
@@ -631,11 +713,7 @@ impl pub_sub::GuestPublisher for Arc<MyPublisher> {
         loop {
             let order = self.order.lock().unwrap().clone();
             for index in order.iter().copied() {
-                match mem(&self.pool[index]).create_partition(
-                    0,
-                    self.element_size,
-                    AttachOptions::WRITE,
-                ) {
+                match mem(&self.pool[index]).create_partition(0, self.element_size) {
                     Ok(block) => {
                         let mut order = self.order.lock().unwrap();
                         order.retain(|i| *i != index);
@@ -657,23 +735,18 @@ impl pub_sub::GuestPublisher for Arc<MyPublisher> {
         }
     }
     async fn publish(&self, value: MemoryBlock) -> Result<(), Error> {
-        let lease = mem(&value).lease()?;
-        let number = self.published.fetch_add(1, Ordering::Relaxed);
-        let queues = self.subscribers.lock().unwrap().clone();
-        let mut gone = Vec::new();
-        for queue in queues {
-            if !queue.push(number, mem_clone(&lease)) {
-                gone.push(queue);
-            }
-        }
-        (self.subscribers.lock().unwrap()).retain(|q| !gone.iter().any(|g| Arc::ptr_eq(g, q)));
+        // the publisher can't get this buffer again before the last lease is dropped
+        self.send(mem(&value).lease()?);
         Ok(())
+    }
+    async fn forward(&self, value: Lease) {
+        self.send(value);
     }
     fn subscribers(&self) -> pub_sub::Subscriber {
         pub_sub::Subscriber::new(Clone::clone(self))
     }
 
-    fn get_stream(&self, queue: u32) -> wit_bindgen::StreamReader<MemoryBlock> {
+    fn get_stream(&self, queue: u32) -> wit_bindgen::StreamReader<Lease> {
         self.subscribe(queue)
     }
 }

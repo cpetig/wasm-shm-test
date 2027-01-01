@@ -5,7 +5,7 @@ use flat_types::test_typed_analysis::{
 };
 use std::cell::RefCell;
 use wasm_shm::flat::{self, Assign, Fill, View};
-use wasm_shm::{Block, CallError, Future, Input, Output, Reply, Stream};
+use wasm_shm::{Block, Buffer, CallError, Future, Input, Output, Owned, Reply, Stream};
 use wit_bindgen::FutureReader;
 
 wit_bindgen::generate!({
@@ -32,10 +32,7 @@ fn samples<'a>(reading: &View<'a, Reading>) -> &'a [f32] {
 
 // the function which doesn't belong to an interface
 impl Guest for Filter {
-    fn join(
-        words: Input<'_, List<Text>>,
-        result: Output<'_, Text>,
-    ) -> Result<Reply<Text>, CallError> {
+    fn join(words: Input<'_, List<Text>>, result: Output<Text>) -> Result<Reply<Text>, CallError> {
         let words: Vec<_> = words.view().iter().map(|word| word.as_str()).collect();
         result.fill(|w| w.set(&words.join(" ")))
     }
@@ -47,7 +44,7 @@ impl AnalysisGuest for Filter {
     fn summarize(
         readings: Input<'_, List<Reading>>,
         threshold: f32,
-        result: Output<'_, flat::Result<List<Text>, Text>>,
+        result: Output<flat::Result<List<Text>, Text>>,
     ) -> Result<Reply<flat::Result<List<Text>, Text>>, CallError> {
         let readings = readings.view();
         if let Some(empty) = readings.iter().find(|r| samples(r).is_empty()) {
@@ -88,9 +85,9 @@ impl AnalysisGuest for Filter {
     async fn ramp(
         count: u32,
         step: f32,
-        result: Output<'_, List<f32>>,
+        result: Output<List<f32>>,
     ) -> Result<Reply<List<f32>>, CallError> {
-        // the size is known: this function insists on the buffer of the caller
+        // the size is known, so ask the caller for a larger buffer instead of creating one
         let required = 8 + 4 * count;
         if result.capacity() < required {
             return Ok(result.overflow(required));
@@ -104,7 +101,7 @@ impl AnalysisGuest for Filter {
         })
     }
 
-    fn sums(tables: Input<'_, Tables>, result: Output<'_, Sums>) -> Result<Reply<Sums>, CallError> {
+    fn sums(tables: Input<'_, Tables>, result: Output<Sums>) -> Result<Reply<Sums>, CallError> {
         let tables = tables.view();
         result.fill(|mut list| {
             list.allocate(tables.count())?;
@@ -130,8 +127,8 @@ impl AnalysisGuest for Filter {
 
     async fn gather(
         (mut words, last): (Stream<Text>, Option<Future<Text>>),
-        result: Output<'_, Text>,
-    ) -> Result<Reply<Text>, CallError> {
+        result: Output<Text>,
+    ) -> Result<Owned<Text>, CallError> {
         let mut all = Vec::new();
         while let Some(word) = words.next().await {
             all.push(word.read(|v| v.as_str().to_string())?);
@@ -146,10 +143,10 @@ impl AnalysisGuest for Filter {
         let count = text.view().as_str().len() as u32;
         // stays leased after the end of this call
         let block = text.to_block();
-        let (writer, reader) = wit_future::new::<MemoryBlock>(|| unreachable!("always written"));
+        let (writer, reader) = wit_future::new::<Lease>(|| unreachable!("always written"));
         wit_bindgen::spawn(async move {
             // an error if the caller isn't interested
-            let _ = writer.write(block.into_memory_block()).await;
+            let _ = writer.write(block.into_lease()).await;
         });
         (count, Future::new(reader))
     }
@@ -166,8 +163,8 @@ impl AnalysisGuest for Filter {
         samples: Input<'_, List<f32>>,
         limit: FutureReader<f32>,
         checks: Checks,
-        result: Output<'_, List<Event>>,
-    ) -> Result<Reply<List<Event>>, CallError> {
+        result: Output<List<Event>>,
+    ) -> Result<Owned<List<Event>>, CallError> {
         // already accessible while this waits
         let values = samples.try_view()?.as_slice().expect("aligned");
         let limit = limit.await;
@@ -216,37 +213,47 @@ impl AnalysisGuest for Filter {
     }
 }
 
-#[derive(Default)]
 struct Accumulator {
     all: RefCell<Vec<f32>>,
-    latest: RefCell<Option<Block<List<f32>>>>,
+    latest: RefCell<Block<List<f32>>>,
+    /// the result of the next call of `previous-count`
+    prepared: RefCell<Owned<List<u32>>>,
+}
+
+fn prepare(buffer: Buffer, count: usize) -> Owned<List<u32>> {
+    let result = buffer.write(|w| w.copy_from_slice(&[count as u32]));
+    result.expect("large enough")
 }
 
 impl GuestAccumulator for Accumulator {
     fn new(start: Input<'_, List<f32>>) -> Self {
+        let start = start.view().as_slice().expect("aligned").to_vec();
+        let empty = Buffer::new(16).fill(|w| w.copy_from_slice(&[]));
         Self {
-            all: RefCell::new(start.view().as_slice().expect("aligned").to_vec()),
-            ..Self::default()
+            latest: RefCell::new(empty.expect("large enough")),
+            prepared: RefCell::new(prepare(Buffer::new(16), start.len())),
+            all: RefCell::new(start),
         }
     }
 
     fn add(&self, samples: Input<'_, List<f32>>) {
         // keeps the storage of the caller leased, there is no copy of the contents
-        *self.latest.borrow_mut() = Some(samples.to_block());
+        *self.latest.borrow_mut() = samples.to_block();
         let samples = samples.view().as_slice().expect("aligned");
         self.all.borrow_mut().extend_from_slice(samples);
     }
 
-    fn samples(&self, result: Output<'_, List<f32>>) -> Result<Reply<List<f32>>, CallError> {
+    fn samples(&self, result: Output<List<f32>>) -> Result<Reply<List<f32>>, CallError> {
         result.fill(|w| w.copy_from_slice(&self.all.borrow()))
     }
 
-    fn latest(&self, result: Output<'_, List<f32>>) -> Result<Reply<List<f32>>, CallError> {
-        match &*self.latest.borrow() {
-            // ignores the buffer of the caller
-            Some(block) => Ok(block.clone().into()),
-            None => result.fill(|w| w.copy_from_slice(&[])),
-        }
+    fn latest(&self) -> Block<List<f32>> {
+        self.latest.borrow().clone()
+    }
+
+    fn previous_count(&self, result: Output<List<u32>>) -> Result<Reply<List<u32>>, CallError> {
+        let next = prepare(result.into_buffer(), self.all.borrow().len());
+        Ok(self.prepared.replace(next).into())
     }
 }
 

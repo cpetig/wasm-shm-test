@@ -63,8 +63,12 @@ interface analysis {
         constructor(start: list<f32>);
         add: func(samples: list<f32>);
         samples: func() -> list<f32>;
-        /// the argument of the last `add`, empty before
-        latest: func() -> list<f32>;
+        /// The argument of the last `add`, empty before. This lends the value, so the caller has to drop
+        /// it before the accumulator. There is no buffer and no copy.
+        latest: func() -> borrow<list<f32>>;
+        /// The number of samples at the time of the previous call. The callee prepares each result in
+        /// advance, in the buffer of the call before.
+        previous-count: func() -> list<u32>;
     }
 }
 

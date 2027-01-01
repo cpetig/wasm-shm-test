@@ -71,7 +71,7 @@ static size_t memory_pages() {
 }
 
 /// one line for all events
-static std::string describe(const Block<flat::List<FlatEvent>> &block) {
+static std::string describe(const Owned<flat::List<FlatEvent>> &block) {
   auto events = ok(block.Read());
   std::string result;
   for (const FlatEvent &event : *events) {
@@ -106,17 +106,17 @@ static Accumulator start(std::vector<float> samples) {
 
 /// a function which doesn't belong to an interface, and a constructor
 static void other_functions() {
-  Buffer buffer(64);
+  Pool pool(64);
   auto words = ok(Buffer(64).Fill<flat::List<flat::String>>([](flat::Writer &w, auto &list) {
     flat::String *word = w.Allocate(list, 2);
     return word != nullptr && w.Set(word[0], "function") && w.Set(word[1], "of the world");
   }));
   {
-    auto text = ok(::app::Join(words, buffer));
+    auto text = ok(::app::Join(words, pool));
     std::printf("ok: %s\n", std::string(ok(text.Read())->view()).c_str());
   }
   Accumulator started = start({1, 2, 3});
-  CHECK(ok(ok(started.Samples(buffer)).Read())->size() == 3);
+  CHECK(ok(ok(started.Samples(pool)).Read())->size() == 3);
 }
 
 /// a map, and lists with a fixed length
@@ -139,8 +139,8 @@ static void tables() {
     }
     return true;
   }));
-  Buffer buffer(256);
-  auto result = ok(Sums(block, buffer));
+  Pool pool(256);
+  auto result = ok(Sums(block, pool));
   auto access = ok(result.Read());
   const char *separator = "ok: sums ";
   for (const auto &[name, value] : *access) {
@@ -158,25 +158,24 @@ static Block<flat::String> text(std::string_view text) {
   return ok(Buffer(64).Fill<flat::String>([&](flat::Writer &w, auto &s) { return w.Set(s, text); }));
 }
 
-static wit::Task<void> write_parts(wit::StreamWriter<MemoryBlock> words,
-                                   wit::FutureWriter<MemoryBlock> last) {
+static wit::Task<void> write_parts(wit::StreamWriter<Lease> words, wit::FutureWriter<Lease> last) {
   for (auto word : {"a stream", "and a future"}) {
-    std::vector<MemoryBlock> blocks;
-    blocks.push_back(text(word).into_memory_block());
+    std::vector<Lease> blocks;
+    blocks.push_back(text(word).into_lease());
     co_await words.write(std::move(blocks));
   }
   { auto done = std::move(words); } // the end of the stream
-  CHECK(co_await last.write(text("in a tuple").into_memory_block()));
+  CHECK(co_await last.write(text("in a tuple").into_lease()));
 }
 
 // streams and futures inside of other types, each of their elements is a block
 static wit::Task<void> nested() {
   using Parts = std::tuple<Stream<flat::String>, std::optional<Future<flat::String>>>;
-  Buffer buffer(64);
+  Pool pool(64);
   {
-    auto [words, reader] = wit::stream_new<MemoryBlock>();
-    auto [last, last_reader] = wit::future_new<MemoryBlock>();
-    auto call = Gather(Parts(std::move(reader), std::move(last_reader)), buffer);
+    auto [words, reader] = wit::stream_new<Lease>();
+    auto [last, last_reader] = wit::future_new<Lease>();
+    auto call = Gather(Parts(std::move(reader), std::move(last_reader)), pool);
     co_await write_parts(std::move(words), std::move(last));
     auto result = ok(co_await call);
     auto all = ok(result.Read());
@@ -185,9 +184,9 @@ static wit::Task<void> nested() {
 
   // without the optional future
   {
-    auto [words, reader] = wit::stream_new<MemoryBlock>();
+    auto [words, reader] = wit::stream_new<Lease>();
     { auto done = std::move(words); }
-    auto result = ok(co_await Gather(Parts(std::move(reader), std::nullopt), buffer));
+    auto result = ok(co_await Gather(Parts(std::move(reader), std::nullopt), pool));
     CHECK(ok(result.Read())->empty());
   }
 
@@ -204,7 +203,8 @@ static wit::Task<void> nested() {
 }
 
 static wit::Task<void> waiting() {
-  Buffer storage(64), buffer(1024);
+  Buffer storage(64);
+  Pool pool(1024);
   {
     auto samples = ok(storage.Fill<flat::List<float>>([](flat::Writer &w, auto &list) {
       return w.Copy(list, std::vector<float>{1, 2, 5, 1, 3});
@@ -212,7 +212,7 @@ static wit::Task<void> waiting() {
     const Checks both = Checks::kRising | Checks::kFalling;
     {
       auto [limit, reader] = wit::future_new<float>();
-      auto call = Watch(samples, std::move(reader), both, buffer);
+      auto call = Watch(samples, std::move(reader), both, pool);
       CHECK(!call.done());
       CHECK(co_await limit.write(2.5f));
       auto result = ok(co_await call);
@@ -223,7 +223,7 @@ static wit::Task<void> waiting() {
     {
       auto [limit, reader] = wit::future_new<float>();
       {
-        auto call = Watch(samples, std::move(reader), both, buffer);
+        auto call = Watch(samples, std::move(reader), both, pool);
         CHECK(!call.done());
       }
       CHECK(!co_await limit.write(2.5f));
@@ -231,7 +231,7 @@ static wit::Task<void> waiting() {
     {
       auto [limit, reader] = wit::future_new<float>();
       auto written = limit.write(9.0f);
-      auto result = ok(co_await Watch(samples, std::move(reader), Checks::kFalling, buffer));
+      auto result = ok(co_await Watch(samples, std::move(reader), Checks::kFalling, pool));
       CHECK(co_await written);
       std::printf("ok: cancelled, then %s\n", describe(result).c_str());
     }
@@ -239,13 +239,12 @@ static wit::Task<void> waiting() {
     // the callee doesn't start yet: give up one of the calls, and finish the other one
     {
       Pause(true);
-      Buffer other_buffer(1024);
       auto [other_limit, other_reader] = wit::future_new<float>();
       auto [limit, reader] = wit::future_new<float>();
-      auto call = Watch(samples, std::move(reader), Checks::kRising, buffer);
+      auto call = Watch(samples, std::move(reader), Checks::kRising, pool);
       CHECK(!call.done());
       {
-        auto other = Watch(samples, std::move(other_reader), both, other_buffer);
+        auto other = Watch(samples, std::move(other_reader), both, pool);
         CHECK(!other.done());
       }
       CHECK(!co_await other_limit.write(0));
@@ -253,10 +252,9 @@ static wit::Task<void> waiting() {
       CHECK(co_await limit.write(3.0f));
       auto result = ok(co_await call);
       std::printf("ok: delayed, then %s\n", describe(result).c_str());
-      CHECK(available(other_buffer));
     }
   }
-  CHECK(available(storage) && available(buffer));
+  CHECK(available(storage));
 }
 
 int main() {
@@ -275,31 +273,34 @@ int main() {
   CHECK(Count(readings) == 3);
   std::puts("ok: the callee sees 3 readings");
 
-  Buffer buffer(1024);
+  // the callee fills in a buffer of this pool, it returns when the result is destroyed
+  Pool pool(1024);
+  auto lines = [](const auto &summary) {
+    auto access = ok(summary.Read());
+    CHECK(access->has_value());
+    std::string lines;
+    for (const flat::String &line : access->value())
+      lines += (lines.empty() ? "\"" : ", \"") + std::string(line.view()) + "\"";
+    return lines;
+  };
   {
-    auto summary = ok(Summarize(readings, 5.0f, buffer));
-    {
-      auto access = ok(summary.Read());
-      CHECK(access->has_value());
-      std::string lines;
-      for (const flat::String &line : access->value())
-        lines += (lines.empty() ? "\"" : ", \"") + std::string(line.view()) + "\"";
-      CHECK(lines == "\"2: high = 15 (suspicious)\", \"3: higher = 30 (-)\"");
-      std::printf("ok: summary [%s]\n", lines.c_str());
-    }
-    // the result leases the buffer, it can be written again once the result is gone
-    CHECK(busy(buffer));
-    auto read_only = write_attach(summary.get());
-    CHECK(!read_only.has_value() && read_only.error() == Error::kReadOnly);
-    std::optional copy = summary.Clone();
-    std::optional original = std::move(summary);
-    original.reset();
-    CHECK(busy(buffer));
-    copy.reset();
-    CHECK(available(buffer));
+    std::optional summary = ok(Summarize(readings, 5.0f, pool));
+    const std::string expected = lines(*summary);
+    CHECK(expected == "\"2: high = 15 (suspicious)\", \"3: higher = 30 (-)\"");
+    std::printf("ok: summary [%s]\n", expected.c_str());
+
+    // the memory of the result isn't used again before the last lease is destroyed
+    auto lease = ok(summary->Lease());
+    summary.reset();
+    CHECK(pool.size() == 1);
+    auto again = ok(Summarize(readings, 25.0f, pool));
+    CHECK(ok(again.Read())->value().size() == 1);
+    CHECK(lines(lease.Clone()) == expected);
   }
-  CHECK(ok(ok(Summarize(readings, 25.0f, buffer)).Read())->value().size() == 1);
-  std::puts("ok: buffer locked by the result, and reused afterwards");
+  for (int i = 0; i < 3; ++i)
+    ok(Summarize(readings, 25.0f, pool));
+  CHECK(pool.size() == 2);
+  std::puts("ok: results share two buffers");
 
   // an error of the interface travels inside of the block
   {
@@ -309,37 +310,31 @@ int main() {
         fill(w, *r, 4, "empty", {}, {});
       return r != nullptr;
     }));
-    auto failed = ok(Summarize(empty, 0.0f, buffer));
+    auto failed = ok(Summarize(empty, 0.0f, pool));
     auto access = ok(failed.Read());
     CHECK(!access->has_value() && access->error().view() == "empty");
   }
   std::puts("ok: result::err");
 
-  // too small buffers: the callee uses a larger one of its own ...
-  Buffer small(16);
+  // too small buffers: the callee returns a larger one of its own, this belongs to our pool now ...
   {
-    auto summary = ok(Summarize(readings, 0.0f, small));
-    CHECK(ok(summary.Read())->value().size() == 3);
-    CHECK(available(small)); // not used
+    Pool small(16);
+    CHECK(ok(ok(Summarize(readings, 0.0f, small)).Read())->value().size() == 3);
+    CHECK(small.Take().capacity() > 1000);
   }
-  std::puts("ok: result doesn't fit, returned in a different block");
-  // ... or tells the size
-  auto overflow = Ramp(20000, 0.5f, small).get();
-  CHECK(!overflow.has_value() && overflow.error().kind == Kind::kOverflow);
-  const uint32_t required = overflow.error().value;
-  auto too_small = small.Fill<flat::List<float>>(
+  std::puts("ok: result doesn't fit, returned in a larger block");
+  // ... or asks for the size, then the generated code repeats the call
+  Pool small(16);
+  auto ramp_result = ok(Ramp(20000, 0.5f, small).get());
+  {
+    auto samples = ok(ramp_result.Read());
+    CHECK(samples->size() == 20000 && (*samples)[19999] == 9999.5f);
+    CHECK(ramp_result.get().Layout().size == 8 + 4 * 20000);
+  }
+  std::puts("ok: async function returned 20000 samples, after asking for a larger buffer");
+  auto too_small = Buffer(16).Fill<flat::List<float>>(
       [](flat::Writer &w, auto &list) { return w.Copy(list, std::vector<float>(9)); });
   CHECK(!too_small.has_value() && too_small.error().kind == Kind::kTooSmall);
-  std::printf("ok: overflow, %u bytes needed\n", static_cast<unsigned>(required));
-
-  // large enough to get attached instead of copied, async
-  Buffer large(required);
-  auto ramp = ok(Ramp(20000, 0.5f, large).get());
-  {
-    auto samples = ok(ramp.Read());
-    CHECK(samples->size() == 20000 && (*samples)[19999] == 9999.5f);
-  }
-  std::puts("ok: async function returned 20000 samples");
 
   tables();
   other_functions();
@@ -348,40 +343,53 @@ int main() {
   nested().get();
 
   // methods, and passing a result on as an argument without touching it
-  Buffer total(200000);
+  auto ramp = ok(ramp_result.Lease());
   {
-    Accumulator accumulator = start({});
-    CHECK(ok(ok(accumulator.Latest(small)).Read())->empty());
-    accumulator.Add(ramp);
-    accumulator.Add(ramp);
-    CHECK(ok(ok(accumulator.Samples(total)).Read())->size() == 40000);
+    std::optional accumulator = start({});
+    CHECK(ok(accumulator->Latest().Read())->empty());
+    accumulator->Add(ramp);
+    accumulator->Add(ramp);
+    CHECK(ok(ok(accumulator->Samples(pool)).Read())->size() == 40000);
     std::puts("ok: result forwarded to a method");
 
-    // the callee kept its argument: it returns the same storage, which is still locked
+    // the callee kept its argument and lends it: the same storage, which is still locked
     Buffer own(64);
-    accumulator.Add(ok(own.Fill<flat::List<float>>([](flat::Writer &w, auto &list) {
+    accumulator->Add(ok(own.Fill<flat::List<float>>([](flat::Writer &w, auto &list) {
       return w.Copy(list, std::vector<float>{1.0f, 2.0f});
     })));
     CHECK(busy(own));
-    Buffer unused(16);
-    std::optional latest = ok(accumulator.Latest(unused));
+    std::optional second = start({});
     {
-      auto samples = ok(latest->Read());
+      // has to be destroyed before the accumulator
+      auto latest = accumulator->Latest();
+      auto samples = ok(latest.Read());
       CHECK(samples->size() == 2 && (*samples)[0] == 1.0f && (*samples)[1] == 2.0f);
+      second->Add(latest.block());
     }
-    {
-      Accumulator last = std::move(accumulator);
-    }
+    accumulator.reset();
     CHECK(busy(own));
-    latest.reset();
+    second.reset();
     CHECK(available(own));
   }
-  std::puts("ok: argument kept and returned without a copy, free after the last lease");
+  std::puts("ok: argument kept and lent without a copy, free after the last lease");
+
+  // the callee keeps the buffer of a call for the next one, and returns a different one
+  {
+    Accumulator accumulator = start({0.5f});
+    Pool one(64);
+    std::string counts;
+    for (int i = 0; i < 4; ++i) {
+      accumulator.Add(ramp);
+      auto count = ok(accumulator.PreviousCount(one));
+      counts.append(i == 0 ? "" : ", ").append(std::to_string((*ok(count.Read()))[0]));
+    }
+    std::printf("ok: results prepared in advance [%s]\n", counts.c_str());
+  }
 
   // caller and callee also agree on a less aligned part of a block
   {
     MemoryBlock block(8192);
-    auto part = block.CreatePartition(4, 1000, AttachOptions::kWrite);
+    auto part = block.CreatePartition(4, 1000);
     CHECK(part.has_value() && part->Layout().alignment == 4);
     auto samples = ok(Buffer(std::move(*part)).Fill<flat::List<float>>([](flat::Writer &w, auto &list) {
       return w.Copy(list, std::vector<float>(9, 1.0f));
@@ -397,10 +405,11 @@ int main() {
     Accumulator accumulator = start({});
     accumulator.Add(ramp);
     accumulator.Add(ramp);
-    const size_t pages = memory_pages();
+    ok(accumulator.Samples(pool));
+    const size_t pages = memory_pages(), buffers = pool.size();
     for (int i = 0; i < 1000; ++i)
-      CHECK(ok(ok(accumulator.Samples(total)).Read())->size() == 40000);
-    CHECK(memory_pages() == pages);
+      CHECK(ok(ok(accumulator.Samples(pool)).Read())->size() == 40000);
+    CHECK(memory_pages() == pages && pool.size() == buffers);
   }
   std::puts("ok: 1000 calls without growing memory");
 

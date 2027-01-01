@@ -70,28 +70,31 @@ static bool available(buffer_t buffer) {
   return write_attach(lend(buffer)) == APP_SHM_OK;
 }
 
-static SUMMARY(block_t) summarize(READINGS(block_t) readings, float threshold, buffer_t buffer) {
+static SUMMARY(owned_t) summarize(READINGS(block_t) readings, float threshold, app_shm_pool_t *pool) {
   test_typed_analysis_returned_t returned;
-  SUMMARY(block_t) result;
-  test_typed_analysis_summarize(READINGS(borrow)(readings), threshold, lend(buffer), &returned);
-  OK(SUMMARY(receive)(lend(buffer), &returned, &result, NULL));
+  SUMMARY(owned_t) result;
+  app_shm_status_t status;
+  do {
+    test_typed_analysis_summarize(READINGS(borrow)(readings), threshold, app_shm_pool_take(pool), &returned);
+  } while (SUMMARY(receive)(pool, &returned, &result, &status));
+  OK(status);
   return result;
 }
 
-static uint32_t summary_count(SUMMARY(block_t) block) {
+static uint32_t summary_count(SUMMARY(owned_t) value) {
   app_shm_reader_t reader;
   const SUMMARY(t) *summary;
-  OK(SUMMARY(read)(SUMMARY(borrow)(block), &reader, &summary));
+  OK(SUMMARY(read_owned)(value, &reader, &summary));
   CHECK(!summary->is_err);
   uint32_t count = summary->val.ok.len;
   app_shm_close(&reader);
   return count;
 }
 
-static uint32_t samples_count(SAMPLES(block_t) block) {
+static uint32_t samples_count(SAMPLES(owned_t) value) {
   app_shm_reader_t reader;
   const SAMPLES(t) *samples;
-  OK(SAMPLES(read)(SAMPLES(borrow)(block), &reader, &samples));
+  OK(SAMPLES(read_owned)(value, &reader, &samples));
   uint32_t count = samples->len;
   app_shm_close(&reader);
   return count;
@@ -129,38 +132,62 @@ static void wait_for_result(app_subtask_status_t status) {
 }
 
 // Call the async function and wait for the result
-static void ramp(uint32_t count, float step, buffer_t buffer, test_typed_analysis_returned_t *returned) {
-  wait_for_result(test_typed_analysis_ramp(count, step, lend(buffer), returned));
-}
-
-static SAMPLES(block_t) all_samples(accumulator_t accumulator, buffer_t buffer) {
+static SAMPLES(owned_t) ramp(uint32_t count, float step, app_shm_pool_t *pool) {
   test_typed_analysis_returned_t returned;
-  SAMPLES(block_t) result;
-  test_typed_analysis_method_accumulator_samples(test_typed_analysis_borrow_accumulator(accumulator), lend(buffer), &returned);
-  OK(SAMPLES(receive)(lend(buffer), &returned, &result, NULL));
+  SAMPLES(owned_t) result;
+  app_shm_status_t status;
+  do {
+    wait_for_result(test_typed_analysis_ramp(count, step, app_shm_pool_take(pool), &returned));
+  } while (SAMPLES(receive)(pool, &returned, &result, &status));
+  OK(status);
   return result;
 }
 
-static SAMPLES(block_t) latest_samples(accumulator_t accumulator, buffer_t buffer) {
+static SAMPLES(owned_t) all_samples(accumulator_t accumulator, app_shm_pool_t *pool) {
   test_typed_analysis_returned_t returned;
-  SAMPLES(block_t) result;
-  test_typed_analysis_method_accumulator_latest(test_typed_analysis_borrow_accumulator(accumulator), lend(buffer), &returned);
-  OK(SAMPLES(receive)(lend(buffer), &returned, &result, NULL));
+  SAMPLES(owned_t) result;
+  app_shm_status_t status;
+  do {
+    test_typed_analysis_method_accumulator_samples(test_typed_analysis_borrow_accumulator(accumulator), app_shm_pool_take(pool), &returned);
+  } while (SAMPLES(receive)(pool, &returned, &result, &status));
+  OK(status);
   return result;
+}
+
+static SAMPLES(block_t) latest_samples(accumulator_t accumulator) {
+  return SAMPLES(from_lease)(test_typed_analysis_method_accumulator_latest(test_typed_analysis_borrow_accumulator(accumulator)));
+}
+
+static uint32_t previous_count(accumulator_t accumulator, app_shm_pool_t *pool) {
+  test_typed_analysis_returned_t returned;
+  app_flat_list_u32_owned_t result;
+  app_shm_status_t status;
+  do {
+    test_typed_analysis_method_accumulator_previous_count(test_typed_analysis_borrow_accumulator(accumulator), app_shm_pool_take(pool), &returned);
+  } while (app_flat_list_u32_receive(pool, &returned, &result, &status));
+  OK(status);
+  app_shm_reader_t reader;
+  const app_flat_list_u32_t *list;
+  OK(app_flat_list_u32_read_owned(result, &reader, &list));
+  CHECK(list->len == 1);
+  uint32_t count = app_flat_list_u32_data(list)[0];
+  app_shm_close(&reader);
+  app_flat_list_u32_recycle(result, pool);
+  return count;
 }
 
 static void add(accumulator_t accumulator, SAMPLES(block_t) samples) {
   test_typed_analysis_method_accumulator_add(test_typed_analysis_borrow_accumulator(accumulator), SAMPLES(borrow)(samples));
 }
 
-// Prints one line for all events, and drops the block
-static void print_events(const char *what, buffer_t buffer, const test_typed_analysis_returned_t *returned) {
+// Prints one line for all events, the buffer goes to the pool
+static void print_events(const char *what, app_shm_pool_t *pool, buffer_t returned) {
   static const char *levels[] = { "info", "warning", "alarm" };
-  EVENTS(block_t) block;
+  // this function can't be repeated, so there is no `receive`
+  EVENTS(owned_t) value = EVENTS(from_memory_block)(returned);
   app_shm_reader_t reader;
   const EVENTS(t) *events;
-  OK(EVENTS(receive)(lend(buffer), returned, &block, NULL));
-  OK(EVENTS(read)(EVENTS(borrow)(block), &reader, &events));
+  OK(EVENTS(read_owned)(value, &reader, &events));
   printf("ok: %s ", what);
   for (uint32_t i = 0; i < events->len; ++i) {
     const app_flat_test_typed_analysis_event_t *event = &EVENTS(data)(events)[i];
@@ -187,7 +214,7 @@ static void print_events(const char *what, buffer_t buffer, const test_typed_ana
   }
   printf("\n");
   app_shm_close(&reader);
-  EVENTS(drop)(block);
+  EVENTS(recycle)(value, pool);
 }
 
 // Is the value used by the callee?
@@ -225,7 +252,8 @@ static accumulator_t start(const float *data, size_t count) {
 // a function which doesn't belong to an interface, and a constructor
 static void other_functions(void) {
   app_shm_writer_t w;
-  buffer_t arguments = new_buffer(64), buffer = new_buffer(64);
+  buffer_t arguments = new_buffer(64);
+  app_shm_pool_t pool = { .size = 64 };
   app_flat_list_string_t *list;
   app_flat_list_string_block_t words;
   OK(app_flat_list_string_create(&w, lend(arguments), &list));
@@ -236,25 +264,28 @@ static void other_functions(void) {
   }
   OK(app_flat_list_string_publish(&w, &words));
   app_returned_t returned;
-  app_join(app_flat_list_string_borrow(words), lend(buffer), &returned);
-  app_flat_string_block_t text;
-  OK(app_flat_string_receive(lend(buffer), &returned, &text, NULL));
+  app_flat_string_owned_t text;
+  app_shm_status_t status;
+  do {
+    app_join(app_flat_list_string_borrow(words), app_shm_pool_take(&pool), &returned);
+  } while (app_flat_string_receive(&pool, &returned, &text, &status));
+  OK(status);
   app_shm_reader_t reader;
   const app_flat_string_t *string;
-  OK(app_flat_string_read(app_flat_string_borrow(text), &reader, &string));
+  OK(app_flat_string_read_owned(text, &reader, &string));
   printf("ok: %.*s\n", (int) string->len, app_flat_string_data(string));
   app_shm_close(&reader);
-  app_flat_string_drop(text);
+  app_flat_string_recycle(text, &pool);
   app_flat_list_string_drop(words);
 
   static const float data[] = { 1, 2, 3 };
   accumulator_t started = start(data, 3);
-  SAMPLES(block_t) samples = all_samples(started, buffer);
+  SAMPLES(owned_t) samples = all_samples(started, &pool);
   CHECK(samples_count(samples) == 3);
-  SAMPLES(drop)(samples);
+  SAMPLES(recycle)(samples, &pool);
   test_typed_analysis_accumulator_drop_own(started);
   test_shm_exchange_memory_block_drop_own(arguments);
-  test_shm_exchange_memory_block_drop_own(buffer);
+  app_shm_pool_clear(&pool);
 }
 
 // a `map` has the same layout as a list of tuples
@@ -266,7 +297,8 @@ static void tables(void) {
   static const char *names[] = { "small", "large" };
   static const float first[] = { 1, 100 };
   app_shm_writer_t w;
-  buffer_t arguments = new_buffer(1024), buffer = new_buffer(256);
+  buffer_t arguments = new_buffer(1024);
+  app_shm_pool_t pool = { .size = 256 };
   TABLES(t) *list;
   TABLES(block_t) block;
   OK(TABLES(create)(&w, lend(arguments), &list));
@@ -285,12 +317,15 @@ static void tables(void) {
   OK(TABLES(publish)(&w, &block));
 
   test_typed_analysis_returned_t returned;
-  SUMS(block_t) result;
-  test_typed_analysis_sums(TABLES(borrow)(block), lend(buffer), &returned);
-  OK(SUMS(receive)(lend(buffer), &returned, &result, NULL));
+  SUMS(owned_t) result;
+  app_shm_status_t status;
+  do {
+    test_typed_analysis_sums(TABLES(borrow)(block), app_shm_pool_take(&pool), &returned);
+  } while (SUMS(receive)(&pool, &returned, &result, &status));
+  OK(status);
   app_shm_reader_t reader;
   const SUMS(t) *sums;
-  OK(SUMS(read)(SUMS(borrow)(result), &reader, &sums));
+  OK(SUMS(read_owned)(result, &reader, &sums));
   printf("ok: sums ");
   for (uint32_t i = 0; i < sums->len; ++i) {
     const app_flat_tuple2_string_tuple2_array2_f32_string_t *sum = &SUMS(data)(sums)[i];
@@ -300,10 +335,10 @@ static void tables(void) {
   }
   puts("");
   app_shm_close(&reader);
-  SUMS(drop)(result);
+  SUMS(recycle)(result, &pool);
   TABLES(drop)(block);
   test_shm_exchange_memory_block_drop_own(arguments);
-  test_shm_exchange_memory_block_drop_own(buffer);
+  app_shm_pool_clear(&pool);
 }
 
 // calls which have to wait in the callee, while it uses the memory
@@ -311,56 +346,53 @@ static void waiting(void) {
   static const float data[] = { 1, 2, 5, 1, 3 };
   const test_typed_analysis_checks_t rising = TEST_TYPED_ANALYSIS_CHECKS_RISING;
   const test_typed_analysis_checks_t falling = TEST_TYPED_ANALYSIS_CHECKS_FALLING;
-  buffer_t storage = new_buffer(64), buffer = new_buffer(1024);
+  buffer_t storage = new_buffer(64), returned, unused;
+  app_shm_pool_t pool = { .size = 1024 };
   SAMPLES(block_t) samples = publish_samples(storage, data, 5);
-  test_typed_analysis_returned_t returned, unused;
   test_typed_analysis_future_f32_writer_t writer, other_writer;
 
   test_typed_analysis_future_f32_t reader = test_typed_analysis_future_f32_new(&writer);
-  app_subtask_status_t status = test_typed_analysis_watch(SAMPLES(borrow)(samples), reader, rising | falling, lend(buffer), &returned);
+  app_subtask_status_t status = test_typed_analysis_watch(SAMPLES(borrow)(samples), reader, rising | falling, app_shm_pool_take(&pool), &returned);
   CHECK(APP_SUBTASK_STATE(status) != APP_SUBTASK_RETURNED);
   CHECK(write_limit(writer, 2.5f));
   wait_for_result(status);
-  print_events("waited for", buffer, &returned);
+  print_events("waited for", &pool, returned);
 
   // give up, then all of the memory has to be available again
   reader = test_typed_analysis_future_f32_new(&writer);
-  status = test_typed_analysis_watch(SAMPLES(borrow)(samples), reader, rising | falling, lend(buffer), &returned);
+  status = test_typed_analysis_watch(SAMPLES(borrow)(samples), reader, rising | falling, app_shm_pool_take(&pool), &returned);
   CHECK(APP_SUBTASK_STATE(status) != APP_SUBTASK_RETURNED);
   cancel(status, reader);
   CHECK(!write_limit(writer, 2.5f));
   reader = test_typed_analysis_future_f32_new(&writer);
-  status = test_typed_analysis_watch(SAMPLES(borrow)(samples), reader, falling, lend(buffer), &returned);
+  status = test_typed_analysis_watch(SAMPLES(borrow)(samples), reader, falling, app_shm_pool_take(&pool), &returned);
   CHECK(write_limit(writer, 9));
   wait_for_result(status);
-  print_events("cancelled, then", buffer, &returned);
+  print_events("cancelled, then", &pool, returned);
 
   // the callee doesn't start yet: give up one of the calls, and finish the other one
   test_typed_analysis_pause(true);
-  buffer_t other_buffer = new_buffer(1024);
   test_typed_analysis_future_f32_t other_reader = test_typed_analysis_future_f32_new(&other_writer);
   reader = test_typed_analysis_future_f32_new(&writer);
-  status = test_typed_analysis_watch(SAMPLES(borrow)(samples), reader, rising, lend(buffer), &returned);
+  status = test_typed_analysis_watch(SAMPLES(borrow)(samples), reader, rising, app_shm_pool_take(&pool), &returned);
   CHECK(APP_SUBTASK_STATE(status) != APP_SUBTASK_RETURNED);
-  app_subtask_status_t other = test_typed_analysis_watch(SAMPLES(borrow)(samples), other_reader, rising | falling, lend(other_buffer), &unused);
+  app_subtask_status_t other = test_typed_analysis_watch(SAMPLES(borrow)(samples), other_reader, rising | falling, app_shm_pool_take(&pool), &unused);
   CHECK(APP_SUBTASK_STATE(other) != APP_SUBTASK_RETURNED);
   cancel(other, other_reader);
   CHECK(!write_limit(other_writer, 0));
   test_typed_analysis_pause(false);
   CHECK(write_limit(writer, 3));
   wait_for_result(status);
-  print_events("delayed, then", buffer, &returned);
-  CHECK(available(other_buffer));
+  print_events("delayed, then", &pool, returned);
 
   SAMPLES(drop)(samples);
-  CHECK(available(storage) && available(buffer));
-  test_shm_exchange_memory_block_drop_own(other_buffer);
-  test_shm_exchange_memory_block_drop_own(buffer);
+  CHECK(available(storage));
   test_shm_exchange_memory_block_drop_own(storage);
+  app_shm_pool_clear(&pool);
 }
 
-#define STREAM(name) test_typed_analysis_stream_own_memory_block_##name
-#define FUTURE(name) test_typed_analysis_future_own_memory_block_##name
+#define STREAM(name) test_typed_analysis_stream_own_lease_##name
+#define FUTURE(name) test_typed_analysis_future_own_lease_##name
 
 static app_flat_string_block_t new_text(const char *text) {
   buffer_t buffer = new_buffer(64);
@@ -396,43 +428,46 @@ static void sent(uintptr_t writer, app_waitable_status_t status) {
 // streams and futures inside of other types, each of their elements is a block
 static void nested(void) {
   static const char *const words[] = { "a stream", "and a future" };
-  buffer_t buffer = new_buffer(64);
-  test_typed_analysis_returned_t returned;
+  buffer_t returned;
+  app_shm_pool_t pool = { .size = 64 };
+  app_flat_string_owned_t all;
   app_flat_string_block_t text;
-  test_typed_analysis_tuple2_stream_own_memory_block_option_future_own_memory_block_t parts;
+  test_typed_analysis_tuple2_stream_own_lease_option_future_own_lease_t parts;
   STREAM(writer_t) writer;
   FUTURE(writer_t) last;
   parts.f0 = STREAM(new)(&writer);
   parts.f1.is_some = true;
   parts.f1.val = FUTURE(new)(&last);
-  app_subtask_status_t status = test_typed_analysis_gather(parts, lend(buffer), &returned);
+  app_subtask_status_t status = test_typed_analysis_gather(parts, app_shm_pool_take(&pool), &returned);
   for (int i = 0; i < 2; ++i) {
-    test_typed_analysis_own_memory_block_t block = app_flat_string_into_memory_block(new_text(words[i]));
+    test_typed_analysis_own_lease_t block = app_flat_string_into_lease(new_text(words[i]));
     sent(writer, STREAM(write)(writer, &block, 1));
   }
   STREAM(drop_writable)(writer);
-  test_typed_analysis_own_memory_block_t block = app_flat_string_into_memory_block(new_text("in a tuple"));
+  test_typed_analysis_own_lease_t block = app_flat_string_into_lease(new_text("in a tuple"));
   sent(last, FUTURE(write)(last, &block));
   FUTURE(drop_writable)(last);
   wait_for_result(status);
-  OK(app_flat_string_receive(lend(buffer), &returned, &text, NULL));
+  all = app_flat_string_from_memory_block(returned);
+  OK(app_flat_string_lease(all, &text));
+  app_flat_string_recycle(all, &pool);
   print_text("ok: ", text);
 
   // without the optional future
   parts.f0 = STREAM(new)(&writer);
   parts.f1.is_some = false;
   STREAM(drop_writable)(writer);
-  wait_for_result(test_typed_analysis_gather(parts, lend(buffer), &returned));
-  OK(app_flat_string_receive(lend(buffer), &returned, &text, NULL));
+  wait_for_result(test_typed_analysis_gather(parts, app_shm_pool_take(&pool), &returned));
+  all = app_flat_string_from_memory_block(returned);
   app_shm_reader_t reader;
   const app_flat_string_t *string;
-  OK(app_flat_string_read(app_flat_string_borrow(text), &reader, &string));
+  OK(app_flat_string_read_owned(all, &reader, &string));
   CHECK(string->len == 0);
   app_shm_close(&reader);
-  app_flat_string_drop(text);
+  app_flat_string_recycle(all, &pool);
 
   // the callee writes the value after it returned
-  test_typed_analysis_tuple2_u32_future_own_memory_block_t later;
+  test_typed_analysis_tuple2_u32_future_own_lease_t later;
   text = new_text("later");
   wait_for_result(test_typed_analysis_delayed(app_flat_string_borrow(text), &later));
   app_flat_string_drop(text);
@@ -444,13 +479,13 @@ static void nested(void) {
   FUTURE(drop_readable)(later.f1);
   char prefix[32];
   snprintf(prefix, sizeof(prefix), "ok: %u bytes ", (unsigned) later.f0);
-  print_text(prefix, app_flat_string_from_memory_block(block));
+  print_text(prefix, app_flat_string_from_lease(block));
   // not interested
   text = new_text("ignored");
   wait_for_result(test_typed_analysis_delayed(app_flat_string_borrow(text), &later));
   app_flat_string_drop(text);
   FUTURE(drop_readable)(later.f1);
-  test_shm_exchange_memory_block_drop_own(buffer);
+  app_shm_pool_clear(&pool);
 }
 
 int main(void) {
@@ -475,14 +510,24 @@ int main(void) {
   CHECK(test_typed_analysis_count(READINGS(borrow)(readings)) == 3);
   puts("ok: the callee sees 3 readings");
 
-  buffer_t buffer = new_buffer(1024);
-  SUMMARY(block_t) summary_block = summarize(readings, 5, buffer);
+  // the callee fills in a buffer of this pool, it returns with `recycle`
+  app_shm_pool_t pool = { .size = 1024 };
+  SUMMARY(owned_t) summary = summarize(readings, 5, &pool);
   {
+    // the memory of the result isn't used again before the last lease is dropped
+    SUMMARY(block_t) lease;
+    OK(SUMMARY(lease)(summary, &lease));
+    SUMMARY(recycle)(summary, &pool);
+    CHECK(pool.count == 1);
+    summary = summarize(readings, 25, &pool);
+    CHECK(summary_count(summary) == 1);
+    SUMMARY(recycle)(summary, &pool);
+
     static const char *expected[] = { "2: high = 15 (suspicious)", "3: higher = 30 (-)" };
-    const SUMMARY(t) *summary;
-    OK(SUMMARY(read)(SUMMARY(borrow)(summary_block), &reader, &summary));
-    CHECK(!summary->is_err && summary->val.ok.len == 2);
-    const app_flat_string_t *lines = app_flat_list_string_data(&summary->val.ok);
+    const SUMMARY(t) *contents;
+    OK(SUMMARY(read)(SUMMARY(borrow)(lease), &reader, &contents));
+    CHECK(!contents->is_err && contents->val.ok.len == 2);
+    const app_flat_string_t *lines = app_flat_list_string_data(&contents->val.ok);
     for (int i = 0; i < 2; ++i) {
       CHECK(lines[i].len == strlen(expected[i]));
       CHECK(memcmp(app_flat_string_data(&lines[i]), expected[i], lines[i].len) == 0);
@@ -491,21 +536,13 @@ int main(void) {
     printf("ok: summary [\"%.*s\", \"%.*s\"]\n", (int) lines[0].len, app_flat_string_data(&lines[0]),
            (int) lines[1].len, app_flat_string_data(&lines[1]));
     app_shm_close(&reader);
+    SUMMARY(drop)(lease);
   }
-
-  // the result leases the buffer, it can be written again once the result is gone
-  CHECK(busy(buffer));
-  test_shm_exchange_borrow_memory_block_t lease = { summary_block.__handle };
-  CHECK(write_attach(lease) == APP_SHM_HOST_ERROR(TEST_SHM_EXCHANGE_ERROR_READ_ONLY));
-  SUMMARY(block_t) copy = SUMMARY(clone)(SUMMARY(borrow)(summary_block));
-  SUMMARY(drop)(summary_block);
-  CHECK(busy(buffer));
-  SUMMARY(drop)(copy);
-  CHECK(available(buffer));
-  summary_block = summarize(readings, 25, buffer);
-  CHECK(summary_count(summary_block) == 1);
-  SUMMARY(drop)(summary_block);
-  puts("ok: buffer locked by the result, and reused afterwards");
+  for (int i = 0; i < 3; ++i) {
+    SUMMARY(recycle)(summarize(readings, 25, &pool), &pool);
+  }
+  CHECK(pool.count == 2);
+  puts("ok: results share two buffers");
 
   // an error of the interface travels inside of the block
   {
@@ -517,52 +554,46 @@ int main(void) {
       fill(&w, r, 4, "empty", NULL, 0, NULL);
     }
     OK(READINGS(publish)(&w, &empty));
-    summary_block = summarize(empty, 0, buffer);
+    summary = summarize(empty, 0, &pool);
     const SUMMARY(t) *failed;
-    OK(SUMMARY(read)(SUMMARY(borrow)(summary_block), &reader, &failed));
+    OK(SUMMARY(read_owned)(summary, &reader, &failed));
     CHECK(failed->is_err && failed->val.err.len == 5);
     CHECK(memcmp(app_flat_string_data(&failed->val.err), "empty", 5) == 0);
     app_shm_close(&reader);
-    SUMMARY(drop)(summary_block);
+    SUMMARY(recycle)(summary, &pool);
     READINGS(drop)(empty);
     test_shm_exchange_memory_block_drop_own(empty_buffer);
   }
   puts("ok: result::err");
 
-  // too small buffers: the callee uses a larger one of its own ...
-  buffer_t small = new_buffer(16);
-  summary_block = summarize(readings, 0, small);
-  CHECK(summary_count(summary_block) == 3);
-  CHECK(available(small)); // not used
-  SUMMARY(drop)(summary_block);
-  puts("ok: result doesn't fit, returned in a different block");
-  // ... or tells the size
-  test_typed_analysis_returned_t returned;
-  SAMPLES(block_t) ramp_block;
-  uint32_t required = 0;
-  ramp(20000, 0.5f, small, &returned);
-  CHECK(SAMPLES(receive)(lend(small), &returned, &ramp_block, &required) == APP_SHM_OVERFLOW);
-  {
-    static const float zeros[9] = { 0 };
-    SAMPLES(t) *too_large;
-    SAMPLES(block_t) unused;
-    OK(SAMPLES(create)(&w, lend(small), &too_large));
-    CHECK(!SAMPLES(copy)(&w, too_large, zeros, 9));
-    CHECK(SAMPLES(publish)(&w, &unused) == APP_SHM_TOO_SMALL);
-  }
-  printf("ok: overflow, %u bytes needed\n", (unsigned) required);
-
-  // large enough to get attached instead of copied, async
-  buffer_t large = new_buffer(required);
-  ramp(20000, 0.5f, large, &returned);
-  OK(SAMPLES(receive)(lend(large), &returned, &ramp_block, NULL));
+  // too small buffers: the callee returns a larger one of its own, this belongs to our pool now ...
+  app_shm_pool_t small = { .size = 16 };
+  summary = summarize(readings, 0, &small);
+  CHECK(summary_count(summary) == 3);
+  SUMMARY(recycle)(summary, &small);
+  CHECK(small.size > 1000);
+  app_shm_pool_clear(&small);
+  puts("ok: result doesn't fit, returned in a larger block");
+  // ... or asks for the size, then the call is repeated
+  small.size = 16;
+  SAMPLES(owned_t) ramp_result = ramp(20000, 0.5f, &small);
+  CHECK(small.size == 8 + 4 * 20000);
   {
     const SAMPLES(t) *samples;
-    OK(SAMPLES(read)(SAMPLES(borrow)(ramp_block), &reader, &samples));
+    OK(SAMPLES(read_owned)(ramp_result, &reader, &samples));
     CHECK(samples->len == 20000 && SAMPLES(data)(samples)[19999] == 9999.5f);
     app_shm_close(&reader);
   }
-  puts("ok: async function returned 20000 samples");
+  puts("ok: async function returned 20000 samples, after asking for a larger buffer");
+  {
+    static const float zeros[9] = { 0 };
+    SAMPLES(t) *too_large;
+    SAMPLES(owned_t) unused;
+    buffer_t buffer = new_buffer(16);
+    OK(SAMPLES(create)(&w, lend(buffer), &too_large));
+    CHECK(!SAMPLES(copy)(&w, too_large, zeros, 9));
+    CHECK(SAMPLES(complete)(&w, buffer, &unused) == APP_SHM_TOO_SMALL);
+  }
 
   tables();
   other_functions();
@@ -572,39 +603,62 @@ int main(void) {
 
   // methods, and passing a result on as an argument without touching it
   accumulator_t accumulator = start(NULL, 0);
-  SAMPLES(block_t) block = latest_samples(accumulator, small);
-  CHECK(samples_count(block) == 0);
-  SAMPLES(drop)(block);
+  {
+    SAMPLES(block_t) latest = latest_samples(accumulator);
+    const SAMPLES(t) *samples;
+    OK(SAMPLES(read)(SAMPLES(borrow)(latest), &reader, &samples));
+    CHECK(samples->len == 0);
+    app_shm_close(&reader);
+    SAMPLES(drop)(latest);
+  }
+  SAMPLES(block_t) ramp_block;
+  OK(SAMPLES(lease)(ramp_result, &ramp_block));
   add(accumulator, ramp_block);
   add(accumulator, ramp_block);
-  buffer_t total = new_buffer(200000);
-  block = all_samples(accumulator, total);
-  CHECK(samples_count(block) == 40000);
-  SAMPLES(drop)(block);
+  SAMPLES(owned_t) total = all_samples(accumulator, &pool);
+  CHECK(samples_count(total) == 40000);
+  SAMPLES(recycle)(total, &pool);
   puts("ok: result forwarded to a method");
 
-  // the callee kept its argument: it returns the same storage, which is still locked
+  // the callee kept its argument and lends it: the same storage, which is still locked
   {
     static const float data[] = { 1, 2 };
     buffer_t own = new_buffer(64);
-    buffer_t unused = new_buffer(16);
     SAMPLES(block_t) argument = publish_samples(own, data, 2);
     add(accumulator, argument);
     SAMPLES(drop)(argument);
     CHECK(busy(own));
-    SAMPLES(block_t) latest = latest_samples(accumulator, unused);
+    SAMPLES(block_t) latest = latest_samples(accumulator);
     const SAMPLES(t) *samples;
     OK(SAMPLES(read)(SAMPLES(borrow)(latest), &reader, &samples));
     CHECK(samples->len == 2 && memcmp(SAMPLES(data)(samples), data, sizeof(data)) == 0);
     app_shm_close(&reader);
+    accumulator_t second = start(NULL, 0);
+    add(second, latest);
+    // has to be dropped before the accumulator
+    SAMPLES(drop)(latest);
     test_typed_analysis_accumulator_drop_own(accumulator);
     CHECK(busy(own));
-    SAMPLES(drop)(latest);
+    test_typed_analysis_accumulator_drop_own(second);
     CHECK(available(own));
-    test_shm_exchange_memory_block_drop_own(unused);
     test_shm_exchange_memory_block_drop_own(own);
   }
-  puts("ok: argument kept and returned without a copy, free after the last lease");
+  puts("ok: argument kept and lent without a copy, free after the last lease");
+
+  // the callee keeps the buffer of a call for the next one, and returns a different one
+  {
+    static const float data[] = { 0.5f };
+    app_shm_pool_t one = { .size = 64 };
+    accumulator = start(data, 1);
+    printf("ok: results prepared in advance [");
+    for (int i = 0; i < 4; ++i) {
+      add(accumulator, ramp_block);
+      printf("%s%u", i == 0 ? "" : ", ", (unsigned) previous_count(accumulator, &one));
+    }
+    puts("]");
+    test_typed_analysis_accumulator_drop_own(accumulator);
+    app_shm_pool_clear(&one);
+  }
 
   // caller and callee also agree on a less aligned part of a block
   accumulator = start(NULL, 0);
@@ -613,13 +667,15 @@ int main(void) {
     buffer_t whole = new_buffer(8192), part;
     test_shm_exchange_error_t error;
     test_shm_exchange_block_layout_t layout;
-    CHECK(test_shm_exchange_method_memory_block_create_partition(lend(whole), 4, 1000, TEST_SHM_EXCHANGE_ATTACH_OPTIONS_WRITE, &part, &error));
+    CHECK(test_shm_exchange_method_memory_block_create_partition(lend(whole), 4, 1000, &part, &error));
     test_shm_exchange_method_memory_block_layout(lend(part), &layout);
     CHECK(layout.alignment == 4);
-    block = publish_samples(part, ones, 9);
+    SAMPLES(block_t) block = publish_samples(part, ones, 9);
     add(accumulator, block);
-    CHECK(samples_count(block) == 9);
     SAMPLES(drop)(block);
+    total = all_samples(accumulator, &pool);
+    CHECK(samples_count(total) == 9);
+    SAMPLES(recycle)(total, &pool);
     test_typed_analysis_accumulator_drop_own(accumulator);
     test_shm_exchange_memory_block_drop_own(part);
     test_shm_exchange_memory_block_drop_own(whole);
@@ -630,22 +686,22 @@ int main(void) {
   accumulator = start(NULL, 0);
   add(accumulator, ramp_block);
   add(accumulator, ramp_block);
-  size_t pages = memory_pages();
+  SAMPLES(recycle)(all_samples(accumulator, &pool), &pool);
+  size_t pages = memory_pages(), buffers = pool.count;
   for (int i = 0; i < 1000; ++i) {
-    block = all_samples(accumulator, total);
-    CHECK(samples_count(block) == 40000);
-    SAMPLES(drop)(block);
+    total = all_samples(accumulator, &pool);
+    CHECK(samples_count(total) == 40000);
+    SAMPLES(recycle)(total, &pool);
   }
-  CHECK(memory_pages() == pages);
+  CHECK(memory_pages() == pages && pool.count == buffers);
   puts("ok: 1000 calls without growing memory");
 
   test_typed_analysis_accumulator_drop_own(accumulator);
   SAMPLES(drop)(ramp_block);
+  SAMPLES(drop_owned)(ramp_result);
   READINGS(drop)(readings);
-  test_shm_exchange_memory_block_drop_own(total);
-  test_shm_exchange_memory_block_drop_own(large);
-  test_shm_exchange_memory_block_drop_own(small);
-  test_shm_exchange_memory_block_drop_own(buffer);
+  app_shm_pool_clear(&pool);
+  app_shm_pool_clear(&small);
   test_shm_exchange_memory_block_drop_own(arguments);
   puts("typed example passed");
   return 0;

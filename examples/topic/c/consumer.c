@@ -6,7 +6,7 @@
 
 // shorter names for the flat types
 #define SAMPLES(name) consumer_flat_list_test_topic_sensor_sample_##name
-#define STREAM(name) test_topic_sensor_stream_own_memory_block_##name
+#define STREAM(name) test_topic_sensor_stream_own_lease_##name
 typedef consumer_flat_test_topic_sensor_sample_t sample_t;
 
 // `assert` depends on NDEBUG
@@ -40,7 +40,7 @@ static void print(SAMPLES(block_t) block) {
 
 typedef struct {
   STREAM(t) stream;
-  test_topic_sensor_own_memory_block_t next;
+  test_topic_sensor_own_lease_t next;
   unsigned count;
   bool ended, show;
 } subscriber_t;
@@ -57,7 +57,7 @@ static void start_reading(subscriber_t *s) {
 
 static void received(subscriber_t *s, consumer_waitable_status_t status) {
   if (CONSUMER_WAITABLE_COUNT(status) == 1) {
-    SAMPLES(block_t) block = SAMPLES(from_memory_block)(s->next);
+    SAMPLES(block_t) block = SAMPLES(from_lease)(s->next);
     if (s->show) {
       print(block);
     }

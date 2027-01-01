@@ -1,19 +1,51 @@
-//! Sub-partitions of memory blocks: the semantics of `create-partition`,
-//! as assertions. Runs on wasm (`make run-partition`) and natively (`make run-native`).
-use wasm_shm::{Address, AttachOptions, Error, MemoryArea, MemoryBlock};
+//! Ownership of memory: sub-partitions of blocks (`create-partition`) and leases, as assertions.
+//! Runs on wasm (`make run-partition`) and natively (`make run-native`).
+use wasm_shm::{Address, AttachOptions, Error, Lease, MemoryArea, MemoryBlock};
 
 const PAGE: u32 = 4096;
-
-fn write() -> AttachOptions {
-    AttachOptions::WRITE
-}
-fn read() -> AttachOptions {
-    AttachOptions::empty()
-}
+const READ: AttachOptions = AttachOptions::empty();
+const WRITE: AttachOptions = AttachOptions::WRITE;
 
 /// address of an attached area as a pointer into our linear memory
 fn ptr(area: MemoryArea) -> *mut u8 {
     area.addr.take_handle() as *mut u8
+}
+
+/// attach for writing, returns the address
+fn writing(block: &MemoryBlock) -> *mut u8 {
+    ptr(block.attach(WRITE).unwrap())
+}
+
+/// attach for writing and detach, without changing the bytes
+fn publish(block: &MemoryBlock, valid: u32) {
+    writing(block);
+    block.detach(valid);
+}
+
+fn dest(copy: &mut [u8]) -> MemoryArea {
+    MemoryArea {
+        addr: unsafe { Address::from_handle(copy.as_mut_ptr() as usize as _) },
+        size: copy.len() as u32,
+    }
+}
+
+fn copy(lease: &Lease) -> Vec<u8> {
+    let mut copy = vec![0u8; lease.layout().valid as usize];
+    lease.read(dest(&mut copy)).unwrap();
+    copy
+}
+
+/// every access of this block is refused
+fn is_busy(block: &MemoryBlock) -> bool {
+    let results = [
+        block.attach(WRITE).map(|_| ()),
+        block.attach(READ).map(|_| ()),
+        block.lease().map(|_| ()),
+        block.read(dest(&mut [0u8; 4 * PAGE as usize])),
+        block.clear(),
+    ];
+    let busy = results.iter().filter(|r| matches!(r, Err(Error::Busy)));
+    busy.count() == results.len()
 }
 
 fn main() {
@@ -23,184 +55,178 @@ fn main() {
     let size = 4 * PAGE;
     let storage = MemoryBlock::optimum_size(3, size) as usize;
     if storage > 0 {
-        let layout = std::alloc::Layout::from_size_align(storage, 1).unwrap();
-        let addr = unsafe { std::alloc::alloc(layout) };
-        MemoryBlock::add_storage(MemoryArea {
-            addr: unsafe { Address::from_handle(addr as usize as _) },
-            size: storage as u32,
-        })
-        .unwrap();
+        let area = vec![0u8; storage].leak();
+        MemoryBlock::add_storage(dest(area)).unwrap();
     }
 
-    // the parent block of 4 pages, the constructor gives read-write rights
     let block = MemoryBlock::new(size);
 
-    // --- creating partitions: rights, overlap, range
-    let p1 = block.create_partition(0, PAGE, write()).ok().unwrap(); // read-write
-    println!("ok: rw partition p1 = [0, {PAGE})");
-    let p2 = block.create_partition(PAGE, PAGE, read()).ok().unwrap(); // read-only
-    println!("ok: ro partition p2 = [{PAGE}, {})", 2 * PAGE);
+    // --- creating partitions: overlap, range
+    let p1 = block.create_partition(0, PAGE).unwrap();
+    let p2 = block.create_partition(PAGE, PAGE).unwrap();
+    println!(
+        "ok: partitions p1 = [0, {PAGE}) and p2 = [{PAGE}, {})",
+        2 * PAGE
+    );
     // partitions of one block must not overlap while they live
-    assert!(matches!(block.create_partition(2048, PAGE, write()), Err(Error::Overlap)));
+    assert!(matches!(
+        block.create_partition(2048, PAGE),
+        Err(Error::Overlap)
+    ));
     println!("ok: [2048, 6144) overlaps p1 and p2 -> overlap");
-    assert!(matches!(block.create_partition(16000, 1000, write()), Err(Error::OutOfRange)));
-    assert!(matches!(block.create_partition(0, 0, write()), Err(Error::OutOfRange)));
+    for (start, size) in [(16000, 1000), (0, 0), (u32::MAX, 2)] {
+        let result = block.create_partition(start, size);
+        assert!(matches!(result, Err(Error::OutOfRange)));
+    }
     println!("ok: [16000, 1000) exceeds the block, and size 0 -> out-of-range");
 
-    // --- read-only handles
-    assert!(matches!(p2.attach(write()), Err(Error::ReadOnly)));
-    println!("ok: attach(write) on read-only p2 -> read-only");
-    assert!(matches!(p2.create_partition(0, 100, write()), Err(Error::ReadOnly)));
-    println!("ok: write partition of read-only p2 -> read-only");
-    // partitions of partitions are fine, the no-overlap rule is per parent
-    let nested = p2.create_partition(0, 100, read()).ok().unwrap();
-    println!("ok: ro partition [0, 100) of p2 (nested)");
-    // a clone keeps the rights of its handle
-    let p2_clone = p2.clone();
-    assert!(matches!(p2_clone.attach(write()), Err(Error::ReadOnly)));
-    println!("ok: clone of read-only p2 is read-only as well");
+    // --- exclusive: a partition takes the whole block away from its owner
+    assert!(is_busy(&block));
+    let nested = p2.create_partition(0, 100).unwrap();
+    assert!(is_busy(&p2));
+    drop(nested);
+    publish(&p2, 1);
+    println!("ok: the parent is busy while it has partitions, also if it is a partition itself");
 
-    // --- every partition is a block of its own: write exclusive, read shared
-    let p1_clone = p1.clone();
-    let area = p1.attach(write()).ok().unwrap();
-    assert!(area.size >= PAGE);
-    let p1_ptr = ptr(area);
-    let pattern: Vec<u8> = (0..200).map(|i| (i * 7 + 1) as u8).collect();
-    unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), p1_ptr, pattern.len()) };
-    // the clone shares the attach state with p1
-    assert!(matches!(p1_clone.attach(read()), Err(Error::Busy)));
-    println!("ok: p1 attached for write, a clone of p1 cannot attach(read) -> busy");
-    p1.detach(pattern.len() as u32);
-    let area = p1_clone.attach(read()).ok().unwrap();
-    assert!(area.size as usize >= pattern.len()); // the valid bytes (everything on wasm)
-    let read_ptr = ptr(area);
-    assert_eq!(unsafe { std::slice::from_raw_parts(read_ptr, pattern.len()) }, &pattern[..]);
-    // readers share
-    let area2 = p1.attach(read()).ok().unwrap();
-    assert!(matches!(p1.attach(write()), Err(Error::Busy)));
-    p1.detach(0);
-    p1_clone.detach(0);
-    let _ = ptr(area2); // the address must be taken, dropping it would drop a handle
-    println!("ok: after detach(n) the clone reads the pattern, readers share, a writer is busy");
-
-    // --- a partition at an unaligned offset, data is shared with the parent
-    let off = 3 * PAGE + 100;
-    let p4 = block.create_partition(off, 1000, write()).ok().unwrap();
-    let area = p4.attach(write()).ok().unwrap();
-    assert!(area.size >= 1000);
-    let p4_ptr = ptr(area);
-    unsafe { p4_ptr.write(0xA5) };
-    unsafe { p4_ptr.add(999).write(0x5A) };
-    p4.detach(1000);
-    // the parent works while its partitions exist
-    let area = block.attach(read()).ok().unwrap();
-    let base = ptr(area);
-    assert_eq!(unsafe { base.add(off as usize).read() }, 0xA5);
-    assert_eq!(unsafe { base.add(off as usize + 999).read() }, 0x5A);
-    assert_eq!(unsafe { std::slice::from_raw_parts(base, pattern.len()) }, &pattern[..]);
-    block.detach(0);
-    println!("ok: marker written through p4 is visible in the parent at {off}, as is p1's pattern at 0");
-
-    // --- write exclusive, read shared also applies between the parent and its partitions
-    let part = p1.attach(write()).ok().unwrap();
-    assert!(matches!(block.attach(write()), Err(Error::Busy)));
-    assert!(matches!(block.attach(read()), Err(Error::Busy)));
-    // different ranges are independent
-    let other = p4.attach(write()).ok().unwrap();
-    unsafe { ptr(part).write(0x42) };
-    let _ = ptr(other);
-    p4.detach(0);
-    p1.detach(1);
-    let whole = block.attach(read()).ok().unwrap();
-    assert!(matches!(p1.attach(write()), Err(Error::Busy)));
-    assert_eq!(unsafe { ptr(whole).read() }, 0x42);
-    block.detach(0);
-    println!("ok: the parent is busy while a partition is attached for write, and vice versa");
-
-    // --- a lease publishes a range: read-only, and nobody can write until it is dropped
-    let _ = ptr(p1.attach(write()).ok().unwrap());
-    assert!(matches!(p1.lease(), Err(Error::Busy)));
-    p1.detach(0);
+    // --- write exclusive, read shared, and only valid bytes
+    assert!(matches!(p1.attach(READ), Err(Error::Empty)));
     assert!(matches!(p1.lease(), Err(Error::Empty)));
-    let _ = ptr(p1.attach(write()).ok().unwrap());
+    assert!(matches!(p1.read(dest(&mut [0u8; 8])), Err(Error::Empty)));
+    let area = p1.attach(WRITE).unwrap();
+    assert_eq!(area.size, PAGE);
+    let pattern: Vec<u8> = (0..200).map(|i| (i * 7 + 1) as u8).collect();
+    unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(), ptr(area), pattern.len()) };
+    assert!(is_busy(&p1));
+    p1.detach(pattern.len() as u32);
+    let area = p1.attach(READ).unwrap();
+    assert_eq!(area.size as usize, pattern.len());
+    let contents = unsafe { std::slice::from_raw_parts(ptr(area), pattern.len()) };
+    assert_eq!(contents, &pattern[..]);
+    // readers share
+    ptr(p1.attach(READ).unwrap());
+    assert!(matches!(p1.attach(WRITE), Err(Error::Busy)));
+    p1.detach(0);
+    assert!(matches!(p1.attach(WRITE), Err(Error::Busy)));
+    p1.detach(0);
+    println!("ok: after detach(n) n bytes are readable, readers share, a writer is busy");
+
+    // --- a partition at an unaligned offset, independent of the others
+    let off = 3 * PAGE + 100;
+    let p4 = block.create_partition(off, 1000).unwrap();
+    assert_eq!((p4.layout().size, p4.layout().alignment), (1000, 4));
+    let (first, fourth) = (writing(&p1), writing(&p4));
+    unsafe {
+        first.write(0x42);
+        fourth.write(0xA5);
+        fourth.add(999).write(0x5A);
+    }
+    p1.detach(200);
+    p4.detach(1000);
+    println!("ok: partitions are written at the same time");
+
+    // --- copy instead of attach
+    let mut contents = vec![0u8; 1000];
+    let small = dest(&mut contents[..999]);
+    assert!(matches!(p4.read(small), Err(Error::WrongSize)));
+    p4.read(dest(&mut contents)).unwrap();
+    assert_eq!((contents[0], contents[999]), (0xA5, 0x5A));
+    println!("ok: read copies the valid bytes");
+
+    // --- a lease publishes the valid bytes: nobody can write until it is dropped
+    writing(&p1);
+    assert!(matches!(p1.lease(), Err(Error::Busy)));
     p1.detach(10);
-    // the lease has the size given to detach
     assert_eq!((p1.layout().size, p1.layout().valid), (PAGE, 10));
-    let lease = p1.lease().ok().unwrap();
+    let lease = p1.lease().unwrap();
     assert_eq!((lease.layout().size, lease.layout().valid), (10, 10));
-    assert!(matches!(lease.attach(write()), Err(Error::ReadOnly)));
-    assert!(matches!(p1.attach(write()), Err(Error::Busy)));
-    assert!(matches!(block.attach(write()), Err(Error::Busy)));
-    let area = lease.attach(read()).ok().unwrap();
+    assert!(matches!(p1.attach(WRITE), Err(Error::Busy)));
+    assert!(matches!(p1.clear(), Err(Error::Busy)));
+    assert!(matches!(p1.create_partition(0, 1), Err(Error::Busy)));
+    // the owner can still read it
+    ptr(p1.attach(READ).unwrap());
+    p1.detach(0);
+    let area = lease.attach().unwrap();
     assert_eq!(area.size, 10);
     assert_eq!(unsafe { ptr(area).read() }, 0x42);
-    lease.detach(0);
-    println!("ok: lease of p1, p1 and the parent are busy for writers");
-    // everything derived from it keeps the lock
-    let derived = lease.clone().create_partition(0, 5, read()).ok().unwrap();
-    assert_eq!(derived.layout().valid, 5);
-    let again = lease.lease().ok().unwrap();
-    drop(lease);
-    drop(again);
-    assert!(matches!(p1.attach(write()), Err(Error::Busy)));
+    lease.detach();
+    println!("ok: lease of p1, which is busy for writers");
+
+    // --- parts of a lease can overlap, and everything derived from it keeps the lock
+    let all = copy(&lease);
+    let (front, back) = (
+        lease.clone().create_partition(0, 7).unwrap(),
+        lease.create_partition(3, 7).unwrap(),
+    );
+    assert_eq!(
+        (copy(&front), copy(&back)),
+        (all[..7].into(), all[3..].into())
+    );
+    assert!(matches!(
+        lease.create_partition(3, 8),
+        Err(Error::OutOfRange)
+    ));
+    assert!(matches!(
+        lease.create_partition(3, 0),
+        Err(Error::OutOfRange)
+    ));
+    drop((lease, front));
+    assert!(matches!(p1.attach(WRITE), Err(Error::Busy)));
     // the owner can wait for it
-    let owner = p1.clone();
-    let order = wit_bindgen::block_on(async move {
+    let order = wit_bindgen::block_on(async {
         let order = std::cell::RefCell::new(Vec::new());
         futures::join!(
             async {
-                owner.released().await;
+                p1.released().await;
                 order.borrow_mut().push("released");
             },
             async {
                 order.borrow_mut().push("drop");
-                drop(derived);
+                drop(back);
             }
         );
-        owner.released().await; // returns immediately
+        p1.released().await; // returns immediately
         order.into_inner()
     });
     assert_eq!(order, ["drop", "released"]);
-    let _ = ptr(p1.attach(write()).ok().unwrap());
-    p1.detach(1);
-    // the lease didn't release the range of the partition
-    assert!(matches!(block.create_partition(0, 10, read()), Err(Error::Overlap)));
+    publish(&p1, 10);
     println!("ok: writable again after the last handle derived from the lease was dropped");
 
-    // --- copy instead of attach, alignment
-    assert_eq!(block.layout().alignment, 8);
-    assert_eq!((p4.layout().size, p4.layout().alignment), (1000, 4));
-    let _ = ptr(p4.attach(write()).ok().unwrap());
-    p4.detach(1000);
-    let mut copy = vec![0u8; 1000];
-    let dest = |copy: &mut [u8]| MemoryArea {
-        addr: unsafe { Address::from_handle(copy.as_mut_ptr() as usize as _) },
-        size: copy.len() as u32,
-    };
-    assert!(matches!(p4.read(dest(&mut copy[..999])), Err(Error::WrongSize)));
-    p4.read(dest(&mut copy)).ok().unwrap();
-    assert_eq!((copy[0], copy[999]), (0xA5, 0x5A));
-    let _ = ptr(p4.attach(write()).ok().unwrap());
-    assert!(matches!(p4.read(dest(&mut copy)), Err(Error::Busy)));
-    p4.detach(0);
-    println!("ok: read copies the block, busy while attached for write");
+    // --- an empty block, for example to hand it over
+    p1.clear().unwrap();
+    assert_eq!(p1.layout().valid, 0);
+    assert!(matches!(p1.attach(READ), Err(Error::Empty)));
+    publish(&p1, 1);
+    println!("ok: clear forgets the contents");
 
-    // --- a range is free again when the last handle of its partition is gone
-    assert!(matches!(block.create_partition(0, PAGE, read()), Err(Error::Overlap)));
+    // --- a range is free again when nothing of its partition is left
+    let lease = p1.lease().unwrap();
     drop(p1);
-    // one handle (the clone) is left
-    assert!(matches!(block.create_partition(0, PAGE, read()), Err(Error::Overlap)));
-    drop(p1_clone);
-    let again = block.create_partition(0, PAGE, write()).ok().unwrap();
-    println!("ok: [0, {PAGE}) is free after the last handle of p1 was dropped");
+    assert!(matches!(block.create_partition(0, 1), Err(Error::Overlap)));
+    assert_eq!(copy(&lease), [0x42]);
+    drop(lease);
+    let again = block.create_partition(0, PAGE).unwrap();
+    println!("ok: [0, {PAGE}) is free after p1 and its lease were dropped");
 
-    // --- the partition keeps the storage alive after the parent is gone
+    // --- the owner of the whole block gets everything back
+    drop((again, p2, p4));
+    wit_bindgen::block_on(block.released());
+    let base = writing(&block);
+    unsafe {
+        assert_eq!(base.read(), 0x42);
+        assert_eq!(base.add(off as usize).read(), 0xA5);
+        assert_eq!(base.add(off as usize + 999).read(), 0x5A);
+    }
+    block.detach(size);
+    println!("ok: the bytes written through p4 are visible in the parent at {off}");
+
+    // --- a partition of a block with contents, this outlives its parent
+    let last = block.create_partition(off, size - off).unwrap();
+    assert_eq!(last.layout().valid, size - off);
     drop(block);
-    let area = again.attach(read()).ok().unwrap();
-    assert_eq!(unsafe { ptr(area).read() }, 0x42);
-    again.detach(0);
-    drop((p2, p2_clone, nested, p4, again));
-    println!("ok: partition outlives the parent handle");
+    let area = last.attach(READ).unwrap();
+    assert_eq!(unsafe { ptr(area).read() }, 0xA5);
+    last.detach(0);
+    println!("ok: partition with contents outlives the parent handle");
 
     println!("partition example passed");
 }

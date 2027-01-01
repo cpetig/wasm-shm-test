@@ -10,7 +10,8 @@ use test::typed::analysis::{
 };
 use wasm_shm::flat::{self, Assign, Creator, Error, Fill, View};
 use wasm_shm::{
-    AttachOptions, Block, Buffer, CallError, Error as ShmError, Future as ShmFuture, Stream,
+    AttachOptions, Block, Buffer, CallError, Error as ShmError, Future as ShmFuture, Owned, Pool,
+    Stream,
 };
 
 wit_bindgen::generate!({
@@ -60,10 +61,10 @@ fn other_functions() {
             w.finish()
         })
         .unwrap();
-    let text = join(&words, &mut Buffer::new(64)).unwrap();
+    let text = join(&words, &Pool::new(64)).unwrap();
     println!("ok: {}", text.read(|v| v.as_str().to_string()).unwrap());
     let started = new_accumulator(&[1.0, 2.0, 3.0]);
-    let samples = started.samples(&mut Buffer::new(64)).unwrap();
+    let samples = started.samples(&Pool::new(64)).unwrap();
     assert_eq!(samples.read(|v| v.count()).unwrap(), 3);
 }
 
@@ -94,7 +95,7 @@ fn tables() {
             w.finish()
         })
         .unwrap();
-    let result = sums(&tables, &mut Buffer::new(256)).unwrap();
+    let result = sums(&tables, &Pool::new(256)).unwrap();
     let lines = result.read(|v| {
         let line = |(name, value): (View<'_, Text>, View<'_, flat::Tuple2<[f32; 2], Text>>)| {
             let (sums, labels) = value.get();
@@ -107,7 +108,7 @@ fn tables() {
 }
 
 /// one line for all events
-fn describe(events: Block<List<Event>>) -> String {
+fn describe(events: Owned<List<Event>>) -> String {
     let event = |event: View<'_, Event>| match event.get() {
         EventCase::Crossing(crossing) => {
             let (position, value, level) = crossing.get();
@@ -137,28 +138,28 @@ fn text(text: &str) -> Block<Text> {
 
 /// streams and futures inside of other types, each of their elements is a block
 async fn nested() {
-    let mut buffer = Buffer::new(64);
-    let (mut words, reader) = wit_stream::new::<MemoryBlock>();
-    let (last, last_reader) = wit_future::new::<MemoryBlock>(|| unreachable!());
+    let pool = Pool::new(64);
+    let (mut words, reader) = wit_stream::new::<Lease>();
+    let (last, last_reader) = wit_future::new::<Lease>(|| unreachable!());
     let write = async move {
         for word in ["a stream", "and a future"] {
-            let unsent = words.write_one(text(word).into_memory_block()).await;
+            let unsent = words.write_one(text(word).into_lease()).await;
             assert!(unsent.is_none());
         }
         drop(words);
-        last.write(text("in a tuple").into_memory_block())
+        last.write(text("in a tuple").into_lease())
             .await
             .expect("the callee reads the last word");
     };
     let parts = (Stream::new(reader), Some(ShmFuture::new(last_reader)));
-    let ((), result) = futures::join!(write, gather(parts, &mut buffer));
+    let ((), result) = futures::join!(write, gather(parts, &pool));
     let result = result.unwrap().read(|v| v.as_str().to_string());
     println!("ok: {}", result.unwrap());
 
     // without the optional future
-    let (words, reader) = wit_stream::new::<MemoryBlock>();
+    let (words, reader) = wit_stream::new::<Lease>();
     drop(words);
-    let result = gather((Stream::new(reader), None), &mut buffer).await;
+    let result = gather((Stream::new(reader), None), &pool).await;
     assert!(result.unwrap().read(|v| v.as_str().is_empty()).unwrap());
 
     // the callee writes the value after it returned
@@ -176,12 +177,12 @@ async fn waiting() {
     let samples = storage
         .fill(|w: Creator<'_, List<f32>>| w.copy_from_slice(&samples))
         .unwrap();
-    let mut buffer = Buffer::new(1024);
+    let pool = Pool::new(1024);
     let both = Checks::RISING | Checks::FALLING;
 
     let (limit, reader) = wit_future::new::<f32>(|| 0.0);
     let result = {
-        let mut call = pin!(watch(&samples, reader, both, &mut buffer));
+        let mut call = pin!(watch(&samples, reader, both, &pool));
         std::future::poll_fn(|cx| {
             assert!(call.as_mut().poll(cx).is_pending());
             Poll::Ready(())
@@ -195,7 +196,7 @@ async fn waiting() {
     // give up, then all of the memory has to be available again
     let (limit, reader) = wit_future::new::<f32>(|| 0.0);
     {
-        let mut call = Box::pin(watch(&samples, reader, both, &mut buffer));
+        let mut call = Box::pin(watch(&samples, reader, both, &pool));
         std::future::poll_fn(|cx| {
             assert!(call.as_mut().poll(cx).is_pending());
             Poll::Ready(())
@@ -206,20 +207,19 @@ async fn waiting() {
     let (limit, reader) = wit_future::new::<f32>(|| 0.0);
     let (written, result) = futures::join!(
         limit.write(9.0),
-        watch(&samples, reader, Checks::FALLING, &mut buffer)
+        watch(&samples, reader, Checks::FALLING, &pool)
     );
     written.unwrap();
     println!("ok: cancelled, then {}", describe(result.unwrap()));
 
     // the callee doesn't start yet: give up one of the calls, and finish the other one
     pause(true);
-    let mut other_buffer = Buffer::new(1024);
     let (_unused, other_reader) = wit_future::new::<f32>(|| 0.0);
     let (limit, reader) = wit_future::new::<f32>(|| 0.0);
     let result = {
-        let mut call = pin!(watch(&samples, reader, Checks::RISING, &mut buffer));
+        let mut call = pin!(watch(&samples, reader, Checks::RISING, &pool));
         {
-            let mut other = Box::pin(watch(&samples, other_reader, both, &mut other_buffer));
+            let mut other = Box::pin(watch(&samples, other_reader, both, &pool));
             std::future::poll_fn(|cx| {
                 assert!(other.as_mut().poll(cx).is_pending());
                 assert!(call.as_mut().poll(cx).is_pending());
@@ -233,9 +233,6 @@ async fn waiting() {
         result.unwrap()
     };
     println!("ok: delayed, then {}", describe(result));
-    other_buffer
-        .fill(|w: Creator<'_, List<f32>>| w.copy_from_slice(&[]))
-        .expect("the cancelled call released its buffer");
     drop(samples);
     storage
         .fill(|w: Creator<'_, List<f32>>| w.copy_from_slice(&[]))
@@ -257,42 +254,30 @@ fn main() {
     assert_eq!(count(&readings), 3);
     println!("ok: the callee sees 3 readings");
 
-    let mut buffer = Buffer::new(1024);
-    let summary = summarize(&readings, 5.0, &mut buffer).expect("summary");
-    let lines: Vec<String> = summary
-        .read(|v| {
-            v.get()
-                .unwrap()
-                .iter()
-                .map(|s| s.as_str().to_string())
-                .collect()
-        })
-        .unwrap();
-    assert_eq!(lines, ["2: high = 15 (suspicious)", "3: higher = 30 (-)"]);
-    println!("ok: summary {lines:?}");
-
-    // the result leases the buffer, it can be written again once the result is gone
-    let write_attach = |buffer: &Buffer| {
-        let block = buffer.as_memory_block();
-        block.attach(AttachOptions::WRITE).map(|area| {
-            let _ = area.addr.take_handle();
-            block.detach(0);
-        })
+    // the callee fills in a buffer of this pool, it returns when the result is dropped
+    let pool = Pool::new(1024);
+    let summary = summarize(&readings, 5.0, &pool).expect("summary");
+    let lines = |summary: View<'_, flat::Result<List<Text>, Text>>| -> Vec<String> {
+        let lines = summary.get().unwrap();
+        lines.iter().map(|s| s.as_str().to_string()).collect()
     };
-    assert!(matches!(write_attach(&buffer), Err(ShmError::Busy)));
-    assert!(matches!(
-        summary.as_memory_block().attach(AttachOptions::WRITE),
-        Err(ShmError::ReadOnly)
-    ));
-    let copy = summary.clone();
+    let expected = ["2: high = 15 (suspicious)", "3: higher = 30 (-)"];
+    assert_eq!(summary.read(lines).unwrap(), expected);
+    println!("ok: summary {expected:?}");
+
+    // the memory of the result isn't used again before the last lease is dropped
+    let lease = summary.lease().unwrap();
     drop(summary);
-    assert!(matches!(write_attach(&buffer), Err(ShmError::Busy)));
-    drop(copy);
-    write_attach_ok(write_attach(&buffer));
-    let again = summarize(&readings, 25.0, &mut buffer).unwrap();
+    assert_eq!(pool.len(), 1);
+    let again = summarize(&readings, 25.0, &pool).unwrap();
     assert_eq!(again.read(|v| v.get().unwrap().count()).unwrap(), 1);
-    drop(again);
-    println!("ok: buffer locked by the result, and reused afterwards");
+    assert_eq!(lease.clone().read(lines).unwrap(), expected);
+    drop((lease, again));
+    for _ in 0..3 {
+        drop(summarize(&readings, 25.0, &pool).unwrap());
+    }
+    assert_eq!(pool.len(), 2);
+    println!("ok: results share two buffers");
 
     // an error of the interface travels inside of the block
     let empty = Buffer::new(256)
@@ -302,38 +287,34 @@ fn main() {
             w.finish()
         })
         .unwrap();
-    let failed = summarize(&empty, 0.0, &mut buffer).unwrap();
+    let failed = summarize(&empty, 0.0, &pool).unwrap();
     failed
         .read(|v| assert_eq!(v.get().err().unwrap().as_str(), "empty"))
         .unwrap();
     println!("ok: result::err");
 
-    // too small buffers: the callee uses a larger one of its own ...
-    let mut small = Buffer::new(16);
-    let summary = summarize(&readings, 0.0, &mut small).unwrap();
+    // too small buffers: the callee returns a larger one of its own, this belongs to our pool now ...
+    let small = Pool::new(16);
+    let summary = summarize(&readings, 0.0, &small).unwrap();
     assert_eq!(summary.read(|v| v.get().unwrap().count()).unwrap(), 3);
-    write_attach_ok(write_attach(&small)); // not used
-    println!("ok: result doesn't fit, returned in a different block");
-    // ... or tells the size
-    let required = match wit_bindgen::block_on(ramp(20_000, 0.5, &mut small)) {
-        Err(CallError::Overflow(size)) => size,
-        other => panic!("unexpected {other:?}"),
-    };
-    let too_small = small.fill(|w: Creator<'_, List<f32>>| w.copy_from_slice(&[0.0; 9]));
-    assert!(matches!(
-        too_small,
-        Err(CallError::Flat(Error::BufferTooSmall))
-    ));
-    println!("ok: overflow, {required} bytes needed");
-
-    // large enough to get attached instead of copied, async
-    let ramp = wit_bindgen::block_on(ramp(20_000, 0.5, &mut Buffer::new(required))).unwrap();
+    drop(summary);
+    assert!(small.take().capacity() > 1000);
+    println!("ok: result doesn't fit, returned in a larger block");
+    // ... or asks for the size, then the generated code repeats the call
+    let small = Pool::new(16);
+    let ramp = wit_bindgen::block_on(ramp(20_000, 0.5, &small)).unwrap();
     ramp.read(|v| {
         let samples = v.as_slice().unwrap();
         assert_eq!((samples.len(), samples[19_999]), (20_000, 9999.5));
     })
     .unwrap();
-    println!("ok: async function returned 20000 samples");
+    assert_eq!(ramp.as_memory_block().layout().size, 8 + 4 * 20_000);
+    println!("ok: async function returned 20000 samples, after asking for a larger buffer");
+    let too_small = Buffer::new(16).fill(|w: Creator<'_, List<f32>>| w.copy_from_slice(&[0.0; 9]));
+    assert!(matches!(
+        too_small,
+        Err(CallError::Flat(Error::BufferTooSmall))
+    ));
 
     tables();
     other_functions();
@@ -343,16 +324,23 @@ fn main() {
 
     // methods, and passing a result on as an argument without touching it
     let accumulator = new_accumulator(&[]);
-    let none = accumulator.latest(&mut small).unwrap();
-    assert_eq!(none.read(|v| v.count()).unwrap(), 0);
+    assert_eq!(accumulator.latest().read(|v| v.count()).unwrap(), 0);
+    let ramp = ramp.lease().unwrap();
     accumulator.add(&ramp);
     accumulator.add(&ramp);
-    let mut buffer = Buffer::new(200_000);
-    let all = accumulator.samples(&mut buffer).unwrap();
+    let all = accumulator.samples(&pool).unwrap();
     assert_eq!(all.read(|v| v.count()).unwrap(), 40_000);
+    drop(all);
     println!("ok: result forwarded to a method");
 
-    // the callee kept its argument: it returns the same storage, which is still locked
+    // the callee kept its argument and lends it: the same storage, which is still locked
+    let write_attach = |buffer: &Buffer| {
+        let block = buffer.as_memory_block();
+        block.attach(AttachOptions::WRITE).map(|area| {
+            let _ = area.addr.take_handle();
+            block.detach(0);
+        })
+    };
     let mut own = Buffer::new(64);
     let arg = own
         .fill(|w: Creator<'_, List<f32>>| w.copy_from_slice(&[1.0, 2.0]))
@@ -360,22 +348,35 @@ fn main() {
     accumulator.add(&arg);
     drop(arg);
     assert!(matches!(write_attach(&own), Err(ShmError::Busy)));
-    let latest = accumulator.latest(&mut Buffer::new(16)).unwrap();
-    assert_eq!(
-        latest.read(|v| v.as_slice().unwrap().to_vec()).unwrap(),
-        [1.0, 2.0]
-    );
+    // the compiler makes sure that the accumulator still exists
+    let latest = accumulator.latest();
+    let contents = latest.read(|v| v.as_slice().unwrap().to_vec());
+    assert_eq!(contents.unwrap(), [1.0, 2.0]);
+    let second = new_accumulator(&[]);
+    second.add(latest.as_block());
+    drop(latest);
     drop(accumulator);
     assert!(matches!(write_attach(&own), Err(ShmError::Busy)));
-    drop(latest);
-    write_attach_ok(write_attach(&own));
-    println!("ok: argument kept and returned without a copy, free after the last lease");
+    drop(second);
+    write_attach(&own).expect("the buffer is free");
+    println!("ok: argument kept and lent without a copy, free after the last lease");
+
+    // the callee keeps the buffer of a call for the next one, and returns a different one
+    let accumulator = new_accumulator(&[0.5]);
+    let one = Pool::new(64);
+    let counts: Vec<u32> = (0..4)
+        .map(|_| {
+            accumulator.add(&ramp);
+            let count = accumulator.previous_count(&one).unwrap();
+            count.read(|v| v.as_slice().unwrap()[0]).unwrap()
+        })
+        .collect();
+    assert_eq!(counts, [1, 20_001, 40_001, 60_001]);
+    println!("ok: results prepared in advance {counts:?}");
 
     // caller and callee also agree on a less aligned part of a block
     let block = MemoryBlock::new(8192);
-    let part = block
-        .create_partition(4, 1000, AttachOptions::WRITE)
-        .unwrap();
+    let part = block.create_partition(4, 1000).unwrap();
     assert_eq!(part.layout().alignment, 4);
     let samples = Buffer::from(part)
         .fill(|w: Creator<'_, List<f32>>| w.copy_from_slice(&[1.0; 9]))
@@ -390,20 +391,16 @@ fn main() {
     let accumulator = new_accumulator(&[]);
     accumulator.add(&ramp);
     accumulator.add(&ramp);
-    drop(all);
-    let pages = memory_pages();
+    drop(accumulator.samples(&pool).unwrap());
+    let (pages, buffers) = (memory_pages(), pool.len());
     for _ in 0..1000 {
-        let block = accumulator.samples(&mut buffer).unwrap();
+        let block = accumulator.samples(&pool).unwrap();
         assert_eq!(block.read(|v| v.count()).unwrap(), 40_000);
     }
-    assert_eq!(memory_pages(), pages);
+    assert_eq!((memory_pages(), pool.len()), (pages, buffers));
     println!("ok: 1000 calls without growing memory");
 
     println!("typed example passed");
-}
-
-fn write_attach_ok(result: Result<(), ShmError>) {
-    result.expect("the buffer is free");
 }
 
 fn memory_pages() -> usize {

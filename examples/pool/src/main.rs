@@ -2,7 +2,7 @@
 //! `allocate` waits for this. Runs on wasm (`make run-pool`) and natively (`make run-native`).
 use std::cell::Cell;
 use wasm_shm::flat::{self, Assign};
-use wasm_shm::{AttachOptions, Block, Buffer, Error, MemoryBlock, Publisher};
+use wasm_shm::{AttachOptions, Block, Buffer, Error, Lease, MemoryBlock, Publisher};
 
 type Message = Block<flat::String<u32>>;
 
@@ -10,28 +10,19 @@ fn text(message: &Message) -> String {
     message.read(|v| v.as_str().to_string()).unwrap()
 }
 
-/// write in place, the buffer keeps the contents after detach
+/// write in place, the value takes over the buffer
 fn write(buffer: MemoryBlock, value: &str) -> MemoryBlock {
-    let mut buffer = Buffer::from(buffer);
-    // the lease isn't needed, `publish` creates its own
-    drop(
-        buffer
-            .fill::<flat::String<u32>, _>(|w| w.set(value))
-            .unwrap(),
-    );
-    buffer.into_memory_block()
+    let message = Buffer::from(buffer).write::<flat::String<u32>, _>(|w| w.set(value));
+    message.unwrap().into_memory_block()
 }
 
 /// Read with delays, returns the numbers received. Keeps the last message until the next one arrives.
-async fn read_slowly(
-    mut stream: wit_bindgen::StreamReader<MemoryBlock>,
-    delays: &[u64],
-) -> Vec<u32> {
+async fn read_slowly(mut stream: wit_bindgen::StreamReader<Lease>, delays: &[u64]) -> Vec<u32> {
     let mut received = Vec::new();
     let mut kept = None;
     let mut delays = delays.iter().cycle();
-    while let Some(block) = stream.next().await {
-        let message = Message::from_memory_block(block);
+    while let Some(lease) = stream.next().await {
+        let message = Message::from_lease(lease);
         received.push(text(&message).parse().unwrap());
         drop(kept.replace(message));
         match delays.next() {
@@ -133,21 +124,16 @@ async fn run() {
     let mut second = publisher.get_stream(1);
     let mut received = Vec::new();
 
-    // --- both subscribers get a read-only lease of the same data
+    // --- both subscribers get a lease of the same data
     for value in ["one", "two"] {
         let buffer = publisher.allocate().await;
         let ((a, b), ()) = futures::join!(
             async { futures::join!(first.next(), second.next()) },
             async { publisher.publish(write(buffer, value)).await.unwrap() }
         );
-        let a = a.unwrap();
-        assert!(matches!(
-            a.attach(AttachOptions::WRITE),
-            Err(Error::ReadOnly)
-        ));
         let (a, b) = (
-            Message::from_memory_block(a),
-            Message::from_memory_block(b.unwrap()),
+            Message::from_lease(a.unwrap()),
+            Message::from_lease(b.unwrap()),
         );
         assert_eq!((text(&a).as_str(), text(&b).as_str()), (value, value));
         received.push((a, b));
@@ -187,9 +173,9 @@ async fn run() {
         .unwrap()
         .addr
         .take_handle();
-    let attached = buffer.clone();
     assert!(matches!(publisher.publish(buffer).await, Err(Error::Busy)));
-    attached.detach(0);
+    // it returned to the pool
+    drop(publisher.allocate().await);
     println!("ok: publish refuses empty and attached buffers");
 
     // --- forward a block from elsewhere, nothing is copied
@@ -197,15 +183,9 @@ async fn run() {
         .fill::<flat::String<u32>, _>(|w| w.set("upstream"))
         .unwrap();
     let (message, _other, ()) = futures::join!(first.next(), second.next(), async {
-        publisher
-            .publish(upstream.into_memory_block())
-            .await
-            .unwrap()
+        publisher.forward(upstream.into_lease()).await
     });
-    assert_eq!(
-        text(&Message::from_memory_block(message.unwrap())),
-        "upstream"
-    );
+    assert_eq!(text(&Message::from_lease(message.unwrap())), "upstream");
     println!("ok: existing data published");
 
     queues().await;

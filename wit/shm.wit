@@ -26,22 +26,21 @@ interface exchange {
     enum error {
         // no storage provided for attach
         no-storage,
-        // non-blocking and no data (read) or no room (write) left,
-        // or a part of the range is locked: see attach and lease
+        // A part of the range is in use in a way which excludes this: an attachment, a lease or a
+        // partition, see memory-block
         busy,
         // add-storage rejects a too small buffer, read a too small destination
         wrong-size,
         // somehow the host decided that it isn't possible to mmap
         internal,
-        // the handle only grants read access: attach with `write`, or a
-        // write partition requested from a read-only handle
+        // detach-checked: the block wasn't attached for writing
         read-only,
         // create-partition: the range overlaps a live partition of the same block
         overlap,
         // create-partition: start+size exceeds the block, or size is 0
         out-of-range,
-        // lease: there are no valid bytes to publish,
-        // attach, read and others: the host has withdrawn this lease (see released)
+        // lease, or access for reading: there are no valid bytes,
+        // everything done with a lease: the host has withdrawn it (see released)
         empty,
         // detach-checked: the contents are not a valid value of this type
         invalid,
@@ -57,31 +56,33 @@ interface exchange {
         // hint of the host: attaching this block is likely faster than `read`
         prefer-attach: bool,
     }
-    resource memory-block {
-        // construct a memory buffer by size, the handle has read-write rights,
-        // the start is aligned to 8 bytes
-        constructor(size: bytes);
 
-        // only useful for shared buffers
-        // the clone keeps the rights (read-write or read-only) of this handle
-        // and shares the attach state (busy) with it
-        clone: func() -> memory-block;
-        
-        // all non-static member functions implicitely borrow a 
-        // memory object as the first argument
+    // Exclusive ownership of a block of memory: there is exactly one handle, so nobody else can write to it or
+    // publish its contents. It can be handed over to another component:
+    // - with contents, for example the result of a function: the new owner can read, modify and
+    //   publish them
+    // - empty, after `clear`: the new owner gets memory to write to, and never sees what was in
+    //   there. The host sets the bytes to zero if the next writer is a different component.
+    // Detach it before. The host treats an attachment of the previous owner like any other one, so
+    // the block is `busy` for the new one.
+    //
+    // Use `lease` to share the contents with others.
+    resource memory-block {
+        // construct a memory buffer by size, the start is aligned to 8 bytes
+        constructor(size: bytes);
 
         // attach memory buffer into linear memory
         // Writing is exclusive and reading is shared for each byte of the
-        // storage, no matter which handle is used: this includes clones,
-        // partitions and the parent. The result is `busy` if the range
-        // overlaps an attachment (or lease) which excludes this one.
+        // storage: this includes leases and partitions. The result is `busy` if there is
+        // an attachment or lease which excludes this one, or a partition.
+        // Only the valid bytes can be read, `empty` if there are none.
         // The host can limit how many blocks a component has attached for
         // reading, this is `busy` as well: detach another one or use `read`.
         attach: func(opt: attach-options) -> result<memory-area, error>;
         // detach buffer, consumed bytes have been written/read
         // The host might leave the memory accessible, but using it after
         // detach is an error.
-        // After writing, the contents behind the consumed bytes are lost: whoever attaches a lease
+        // After writing, the contents behind the consumed bytes are lost: whoever attaches it for reading
         // can see whole pages, so the host clears the rest of the last one.
         detach: func(consumed: bytes);
 
@@ -102,6 +103,11 @@ interface exchange {
         // check at all) the reader has to do this before it relies on it.
         is-checked: func(schema: list<u8>) -> bool;
 
+        // Forget the contents, for example before handing over an empty block. If there are objects
+        // inside of the contents consume them before. Fails with `busy` if this block
+        // can't be written, so afterwards it is ready for any purpose.
+        clear: func() -> result<_, error>;
+
         // pre-allocate position inside linear memory:
         // get recommended allocation size for this object
         // (this adds machine specific alignment padding)
@@ -115,45 +121,39 @@ interface exchange {
         // the area should be at least "minimum-size" big
         add-storage: static func(buffer: memory-area) -> result<_, error>;
 
-        // call on parent to hand out the sub-range [start, start+size) as a
-        // memory-block of its own, typically used by shm management components.
-        // - mode containing `write` requests a read-write partition, otherwise
-        //   it is read-only (`shared` has no meaning here). A read-only handle
-        //   can only create read-only partitions (error `read-only`).
-        // - partitions of the same block (created through any of its clones)
-        //   are siblings and must not overlap while live (error `overlap`).
-        //   A partition is live until its last handle (including clones of it)
-        //   is dropped, then the range is free again. To share a range hand
-        //   out clones of the partition instead of overlapping partitions.
-        // - the range must be inside the block and not empty (`out-of-range`).
-        // - a partition is a block of its own: own size, own attach exclusion
-        //   (write exclusive, read shared) and own valid/consumed bytes. Its
-        //   data is the parent's storage, a write through the partition is
-        //   visible through the parent at offset `start`.
+        // Hand out the sub-range [start, start+size) as a block of its own, typically used by
+        // shm management components.
+        // - this is exclusive as well: the parent can't be attached, leased, read or cleared (`busy`)
+        //   while it has a partition, only the remaining range can be partitioned
+        // - partitions of the same block must not overlap (error `overlap`).
+        //   A partition is live until its handle and everything derived from it (leases and
+        //   partitions) is dropped, then the range is free again.
+        // - the range must be inside the block and not empty (`out-of-range`), and nobody uses it
+        //   (`busy`).
+        // - a partition has its own size and valid bytes. Its data is the
+        //   parent's storage, a write through the partition is
+        //   visible through the parent at offset `start` afterwards.
         // - the partition keeps the parent's storage alive even if the parent
         //   handle is dropped. Partitions can be partitioned again.
         // - on wasm the host maps whole pages, so an unaligned partition also
         //   makes its neighbor bytes in these pages visible (accepted leak).
-        // - the parent can attach the whole block unless this conflicts with
-        //   an attachment or lease of a partition (`busy`, see attach)
-        create-partition: func(start: bytes, size: bytes, mode: attach-options) -> result<memory-block, error>;
+        create-partition: func(start: bytes, size: bytes) -> result<memory-block, error>;
 
-        // Publish the valid bytes, as given to `detach` by the last writer: the
-        // result is a read-only block of this size, and nobody can attach these bytes for writing (`busy`)
-        // until the last handle to it (including clones and partitions) is
-        // dropped. So the receiver can rely on unchanging contents, and the
-        // owner of the storage gets it back for writing afterwards.
-        // - fails with `busy` while a part of the range is attached for writing
-        // - needs no write access, a lease of a lease is fine
-        lease: func() -> result<memory-block, error>;
+        // Publish the valid bytes, as given to `detach` by the last writer:
+        // nobody can attach these bytes for writing (`busy`)
+        // until the last lease is dropped. So the receiver can rely on unchanging
+        // contents, and the owner gets the block back for writing afterwards.
+        // - fails with `busy` while it is attached for writing
+        // - dropping this handle doesn't affect the lease, it keeps the storage alive
+        lease: func() -> result<lease, error>;
 
         layout: func() -> block-layout;
 
         // Wait until nothing prevents the owner from using this block again:
         // there is no attachment or lease of any part of it, and no partition
-        // created from it. Somebody else can still be faster to attach it.
-        // The host can withdraw leases which aren't attached to fulfil this, if
-        // the handle has write access. Using such a lease fails with `empty`.
+        // created from it.
+        // The host can withdraw leases which aren't attached to fulfil this.
+        // Using such a lease fails with `empty`.
         released: async func();
 
         // copy the valid bytes to `dest` instead of attaching it, this is
@@ -164,29 +164,51 @@ interface exchange {
         // the CM implicitely creates a destructor called "drop"
     }
 
-    // The result of a function which writes to a buffer supplied by the caller.
-    // The caller lends this buffer exclusively for the duration of the call.
-    variant returned {
-        // the result is in the buffer of the caller, `detach` told its size
-        in-place,
-        // the result is in a different block (typically a lease), e.g. because
-        // the buffer is too small or because the data already existed
-        other(memory-block),
-        // no result: the buffer is too small and the callee doesn't want to
-        // provide a different one, this size would be sufficient
-        overflow(bytes),
+    // Shared read access to the valid bytes of a block, nobody can change them while a lease exists.
+    resource lease {
+        // another lease of the same bytes, for a further reader
+        clone: func() -> lease;
+        // for reading, see memory-block
+        attach: func() -> result<memory-area, error>;
+        detach: func();
+        // copy the bytes instead, see memory-block
+        read: func(dest: memory-area) -> result<_, error>;
+        // A lease of the sub-range [start, start+size), these can overlap.
+        // `out-of-range` if it is empty or not inside of this lease.
+        create-partition: func(start: bytes, size: bytes) -> result<lease, error>;
+
+        // see memory-block
+        is-checked: func(schema: list<u8>) -> bool;
+        minimum-size: func() -> bytes;
+        layout: func() -> block-layout;
+    }
+
+    // The result of a function which writes to memory supplied by the caller: the caller hands over
+    // an empty block, the callee returns a block with the result. This can be
+    // any block: the callee can keep the one of the caller to fill it in advance for a later call, and there is no order.
+    // So blocks are a resource both sides can manage in pools.
+    type returned = result<memory-block, overflow>;
+    // No result: the block of the caller is too small, and the callee can't provide a larger one.
+    // The call didn't happen: the callee must decide this before any side effect. So the caller can repeat it
+    // with a larger block, this is why functions which take ownership of a handle (or stream
+    // or future) return just a `memory-block` instead of `returned`.
+    record overflow {
+        // an empty block, typically the one of the caller
+        unused: memory-block,
+        // this size would be sufficient
+        required: bytes,
     }
 }
 
 interface pub-sub {
-    use exchange.{memory-block, bytes, error};
+    use exchange.{memory-block, lease, bytes, error};
     // a factory for streams
     resource subscriber {
-        /// Subscribers receive memory handles, everything published from now on.
+        /// Subscribers receive leases of everything published from now on.
         /// Up to `queue` unread messages are kept for a slow subscriber, then
         /// the oldest one is lost for each new one. So 1 (or 0) means: only the latest.
         /// All queues together can't keep more messages than there are buffers.
-        get-stream: func(queue: u32) -> stream<memory-block>;
+        get-stream: func(queue: u32) -> stream<lease>;
         /// clone
         clone: static func(original: borrow<subscriber>) -> subscriber;
     }
@@ -197,18 +219,18 @@ interface pub-sub {
         //clone: static func(original: borrow<publisher>) -> publisher;
         subscribers: func() -> subscriber;
         /// subscription short-cut
-        get-stream: func(queue: u32) -> stream<memory-block>;
+        get-stream: func(queue: u32) -> stream<lease>;
         /// Get a buffer to write to. If there is none the oldest unread messages are
         /// removed from the queues. This waits while all buffers are in use,
-        /// that is until all subscribers dropped their handles to one of them
+        /// that is until all subscribers dropped their leases of one of them
         /// (or a publisher drops its buffer without publishing it).
         allocate: async func() -> memory-block;
-        /// Send a lease of the valid bytes to all subscribers. This doesn't have to
-        /// be a buffer from `allocate`: existing data is forwarded without a copy.
-        /// This never waits for a subscriber. All queued messages get delivered, even if the
-        /// publisher is dropped before.
+        /// Send a lease of the valid bytes to all subscribers. This never waits for a subscriber.
+        /// All queued messages get delivered, even if the publisher is dropped before.
         /// Fails like `lease`, e.g. if the buffer is still attached (`busy`).
         publish: async func(value: memory-block) -> result<_, error>;
+        /// Send existing data, for example from a different publisher, without a copy.
+        forward: async func(value: lease);
     }
 }
 

@@ -6,7 +6,7 @@
 
 // shorter names for the flat types
 #define SAMPLES(name) producer_c_flat_list_test_topic_sensor_sample_##name
-#define STREAM(name) exports_test_topic_sensor_stream_own_memory_block_##name
+#define STREAM(name) exports_test_topic_sensor_stream_own_lease_##name
 typedef producer_c_flat_test_topic_sensor_sample_t sample_t;
 
 // `assert` depends on NDEBUG
@@ -46,9 +46,9 @@ static void release_topic(shared_topic_t *shared) {
   }
 }
 
-exports_test_topic_sensor_stream_own_memory_block_t exports_test_topic_sensor_samples(uint32_t queue) {
+exports_test_topic_sensor_stream_own_lease_t exports_test_topic_sensor_samples(uint32_t queue) {
   shared_topic_t *shared = acquire_topic();
-  exports_test_topic_sensor_stream_own_memory_block_t result = SAMPLES(topic_subscribe)(shared->topic, queue);
+  exports_test_topic_sensor_stream_own_lease_t result = SAMPLES(topic_subscribe)(shared->topic, queue);
   release_topic(shared);
   return result;
 }
@@ -59,12 +59,15 @@ typedef struct {
   producer_c_waitable_set_t set;
   // the call this waits for, or 0
   producer_c_subtask_t subtask;
-  enum { WAIT, ALLOCATE, SEND, READ } step;
+  enum { WAIT, ALLOCATE, SEND, FORWARD, READ } step;
   // arguments of the calls, valid until they return
-  test_shm_exchange_own_memory_block_t block;
+  test_shm_exchange_own_memory_block_t buffer;
   test_shm_pub_sub_result_void_error_t result;
-  // `merge` only
-  exports_test_topic_sensor_stream_own_memory_block_t stream;
+  // `run`: the next message
+  SAMPLES(owned_t) message;
+  // `merge`: the last element of the stream
+  exports_test_topic_sensor_own_lease_t element;
+  exports_test_topic_sensor_stream_own_lease_t stream;
   // `run`: number of values to publish, and published so far
   uint32_t count, done;
 } task_t;
@@ -113,8 +116,7 @@ static bool finished(task_t *task, const producer_c_event_t *event) {
 static void write_samples(task_t *task) {
   producer_c_shm_writer_t writer;
   SAMPLES(t) *samples;
-  SAMPLES(block_t) block;
-  CHECK(SAMPLES(create)(&writer, test_shm_exchange_borrow_memory_block(task->block), &samples) == PRODUCER_C_SHM_OK);
+  CHECK(SAMPLES(create)(&writer, test_shm_exchange_borrow_memory_block(task->buffer), &samples) == PRODUCER_C_SHM_OK);
   sample_t *sample = SAMPLES(allocate)(&writer, samples, 2);
   for (int channel = 0; sample != NULL && channel < 2; ++channel, ++sample) {
     producer_c_flat_string_set(&writer, &sample->channel, channel == 0 ? "left" : "right", channel == 0 ? 4 : 5);
@@ -128,10 +130,7 @@ static void write_samples(task_t *task) {
     }
   }
   // this reports all errors since `create`
-  CHECK(SAMPLES(publish)(&writer, &block) == PRODUCER_C_SHM_OK);
-  // the block keeps the memory
-  test_shm_exchange_memory_block_drop_own(task->block);
-  task->block = SAMPLES(into_memory_block)(block);
+  CHECK(SAMPLES(complete)(&writer, task->buffer, &task->message) == PRODUCER_C_SHM_OK);
 }
 
 // Start the call of the current step
@@ -140,9 +139,12 @@ static producer_c_subtask_status_t start_call(task_t *task) {
     case WAIT:
       return wasi_clocks_monotonic_clock_wait_for(20000000);
     case ALLOCATE:
-      return SAMPLES(topic_allocate)(task->shared->topic, &task->block);
+      return SAMPLES(topic_allocate)(task->shared->topic, &task->buffer);
+    case SEND:
+      // the topic gets the buffer back, and uses it again after the last subscriber
+      return SAMPLES(topic_send)(task->shared->topic, task->message, &task->result);
     default:
-      return SAMPLES(topic_send)(task->shared->topic, SAMPLES(from_memory_block)(task->block), &task->result);
+      return SAMPLES(topic_forward)(task->shared->topic, SAMPLES(from_lease)(task->element));
   }
 }
 
@@ -206,13 +208,12 @@ static bool is_valid(SAMPLES(block_t) block) {
 // `status` is the result of reading the stream, BLOCKED if there is none yet
 static producer_c_callback_code_t continue_merge(task_t *task, producer_c_waitable_status_t status) {
   while (true) {
-    if (task->step == SEND) {
-      CHECK(SAMPLES(topic_sent)(&task->result) == PRODUCER_C_SHM_OK);
+    if (task->step == FORWARD) {
       ++task->done;
       task->step = READ;
     }
     if (status == PRODUCER_C_WAITABLE_STATUS_BLOCKED) {
-      status = STREAM(read)(task->stream, &task->block, 1);
+      status = STREAM(read)(task->stream, &task->element, 1);
       if (status == PRODUCER_C_WAITABLE_STATUS_BLOCKED) {
         producer_c_waitable_join(task->stream, task->set);
         return PRODUCER_C_CALLBACK_CODE_WAIT(task->set);
@@ -223,13 +224,13 @@ static producer_c_callback_code_t continue_merge(task_t *task, producer_c_waitab
     }
     // if the stream has ended as well, the next read reports this again
     status = PRODUCER_C_WAITABLE_STATUS_BLOCKED;
-    SAMPLES(block_t) block = SAMPLES(from_memory_block)(task->block);
+    SAMPLES(block_t) block = SAMPLES(from_lease)(task->element);
     // the subscribers would refuse invalid data, but there is no need to bother them
     if (!is_valid(block)) {
       SAMPLES(drop)(block);
       continue;
     }
-    task->step = SEND;
+    task->step = FORWARD;
     if (!returned(task, start_call(task))) {
       return PRODUCER_C_CALLBACK_CODE_WAIT(task->set);
     }
@@ -241,7 +242,7 @@ static producer_c_callback_code_t continue_merge(task_t *task, producer_c_waitab
   return PRODUCER_C_CALLBACK_CODE_EXIT;
 }
 
-producer_c_callback_code_t exports_test_topic_sensor_merge(exports_test_topic_sensor_stream_own_memory_block_t more) {
+producer_c_callback_code_t exports_test_topic_sensor_merge(exports_test_topic_sensor_stream_own_lease_t more) {
   task_t *task = new_task();
   task->step = READ;
   task->stream = more;
@@ -254,7 +255,7 @@ producer_c_callback_code_t exports_test_topic_sensor_merge_callback(producer_c_e
     producer_c_waitable_join(task->stream, 0);
     return continue_merge(task, event->code);
   }
-  if (task->step == SEND && finished(task, event)) {
+  if (task->step == FORWARD && finished(task, event)) {
     return continue_merge(task, PRODUCER_C_WAITABLE_STATUS_BLOCKED);
   }
   return PRODUCER_C_CALLBACK_CODE_WAIT(task->set);

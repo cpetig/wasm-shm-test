@@ -2,7 +2,9 @@
 //! faulty producer can't publish invalid data, and the receiver doesn't have to check it again.
 //! Runs on wasm (`make run-checked`) and natively (`make run-native`).
 use flat::{Assign, Checker, Fill, Flat};
-use wasm_shm::{Address, AttachOptions, Block, Buffer, CallError, Error, MemoryArea, MemoryBlock};
+use wasm_shm::{
+    Address, AttachOptions, Block, Buffer, CallError, Error, Lease, MemoryArea, MemoryBlock,
+};
 
 const PAGE: u32 = 4096;
 type Text = flat::String<u32>;
@@ -16,6 +18,10 @@ fn schema<T: Flat>() -> Vec<u8> {
 
 fn attach(block: &MemoryBlock, options: AttachOptions) -> *mut u8 {
     block.attach(options).unwrap().addr.take_handle() as *mut u8
+}
+
+fn attach_lease(lease: &Lease) -> *const u8 {
+    lease.attach().unwrap().addr.take_handle() as *const u8
 }
 
 /// a string of 4 bytes, returns the address of its text, which must not be used any more
@@ -47,10 +53,11 @@ fn main() {
             w.finish()
         })
         .unwrap();
-    let lease = block.as_memory_block();
+    let lease = block.as_lease();
     assert!(lease.is_checked(&schema::<Texts>()));
     assert!(lease.clone().is_checked(&schema::<Texts>()));
-    assert!(lease.lease().unwrap().is_checked(&schema::<Texts>()));
+    let same = lease.create_partition(0, lease.layout().size).unwrap();
+    assert!(same.is_checked(&schema::<Texts>()));
     assert!(!lease.is_checked(&schema::<Text>()));
     println!("ok: the host knows that this is a list of strings, also when it is forwarded");
 
@@ -77,7 +84,7 @@ fn main() {
     block.detach(8);
     let lease = block.lease().unwrap();
     assert!(!lease.is_checked(&schema::<Text>()));
-    let received = Block::<Text>::from_memory_block(lease);
+    let received = Block::<Text>::from_lease(lease);
     assert!(matches!(received.read(|_| ()), Err(CallError::Invalid)));
     drop(received);
     println!("ok: the receiver checks unchecked data");
@@ -91,11 +98,7 @@ fn main() {
     println!("ok: reading doesn't change the result");
 
     // writing to a part of the block makes it unknown again
-    let part = |start| {
-        block
-            .create_partition(start, 8, AttachOptions::WRITE)
-            .unwrap()
-    };
+    let part = |start| block.create_partition(start, 8).unwrap();
     let (behind, inside) = (part(16), part(8));
     attach(&behind, AttachOptions::WRITE);
     behind.detach(8);
@@ -116,9 +119,9 @@ fn main() {
     // the bytes of the whole page which somebody else can see
     let visible = || {
         let lease = block.lease().unwrap();
-        let addr = attach(&lease, AttachOptions::empty());
+        let addr = attach_lease(&lease);
         let page = unsafe { std::slice::from_raw_parts(addr, PAGE as usize) }.to_vec();
-        lease.detach(0);
+        lease.detach();
         page
     };
     if cfg!(target_arch = "wasm32") {
@@ -153,13 +156,13 @@ fn main() {
         let lease = block.lease().unwrap();
         unsafe { stale.write_volatile(0xff) };
         assert!(lease.is_checked(&schema::<Text>()));
-        let data = attach(&lease, AttachOptions::empty());
+        let data = attach_lease(&lease);
         let contents = unsafe { std::slice::from_raw_parts(data, 12) };
         assert!(
             Checker::check::<Text>(contents).is_ok(),
             "checked data has changed"
         );
-        lease.detach(0);
+        lease.detach();
     }
     println!("ok: checked data can't change any more");
     println!("checked example passed");

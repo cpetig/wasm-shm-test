@@ -34,11 +34,6 @@ fn describe(block: &Block<Samples>) -> String {
 async fn collect(mut stream: Stream<Samples>) -> Vec<String> {
     let mut received = Vec::new();
     while let Some(block) = stream.next().await {
-        // read-only for everybody
-        assert!(block
-            .as_memory_block()
-            .attach(AttachOptions::WRITE)
-            .is_err());
         received.push(describe(&block));
     }
     received

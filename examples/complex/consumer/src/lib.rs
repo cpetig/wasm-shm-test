@@ -1,5 +1,3 @@
-use wasm_shm::AttachOptions;
-
 wit_bindgen::generate!({
     path: "../wit/",
     world: "rec-world",
@@ -16,16 +14,16 @@ mod pub_sub {
 
 type Index = u8;
 
-fn read_value(buf: wasm_shm::MemoryBlock) {
+fn read_value(buf: wasm_shm::Lease) {
     use flat::Visit;
-    if let Ok(wasm_shm::MemoryArea { addr, size }) = buf.attach(AttachOptions::SHARED) {
+    if let Ok(wasm_shm::MemoryArea { addr, size }) = buf.attach() {
         let slice =
             unsafe { std::slice::from_raw_parts(addr.take_handle() as *const u8, size as usize) };
         let view = flat::View::<flat::Vec<flat::String<Index>, Index>>::new(&slice);
         let mut res = String::new();
         view.visit(|v| v.visit(|s| { res += s; res += " "; }));
         dbg!(res);
-        buf.detach(view.len() as u32);
+        buf.detach();
     } else {
         todo!()
     }

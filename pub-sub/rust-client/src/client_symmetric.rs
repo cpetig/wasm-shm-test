@@ -101,22 +101,21 @@ pub mod test {
             pub enum Error {
                 /// no storage provided for attach
                 NoStorage,
-                /// non-blocking and no data (read) or no room (write) left,
-                /// or a part of the range is locked: see attach and lease
+                /// A part of the range is in use in a way which excludes this: an attachment, a lease or a
+                /// partition, see memory-block
                 Busy,
                 /// add-storage rejects a too small buffer, read a too small destination
                 WrongSize,
                 /// somehow the host decided that it isn't possible to mmap
                 Internal,
-                /// the handle only grants read access: attach with `write`, or a
-                /// write partition requested from a read-only handle
+                /// detach-checked: the block wasn't attached for writing
                 ReadOnly,
                 /// create-partition: the range overlaps a live partition of the same block
                 Overlap,
                 /// create-partition: start+size exceeds the block, or size is 0
                 OutOfRange,
-                /// lease: there are no valid bytes to publish,
-                /// attach, read and others: the host has withdrawn this lease (see released)
+                /// lease, or access for reading: there are no valid bytes,
+                /// everything done with a lease: the host has withdrawn it (see released)
                 Empty,
                 /// detach-checked: the contents are not a valid value of this type
                 Invalid,
@@ -139,8 +138,8 @@ pub mod test {
                     match self {
                         Error::NoStorage => "no storage provided for attach",
                         Error::Busy => {
-                            "non-blocking and no data (read) or no room (write) left,
-            or a part of the range is locked: see attach and lease"
+                            "A part of the range is in use in a way which excludes this: an attachment, a lease or a
+            partition, see memory-block"
                         }
                         Error::WrongSize => {
                             "add-storage rejects a too small buffer, read a too small destination"
@@ -149,8 +148,7 @@ pub mod test {
                             "somehow the host decided that it isn't possible to mmap"
                         }
                         Error::ReadOnly => {
-                            "the handle only grants read access: attach with `write`, or a
-            write partition requested from a read-only handle"
+                            "detach-checked: the block wasn't attached for writing"
                         }
                         Error::Overlap => {
                             "create-partition: the range overlaps a live partition of the same block"
@@ -159,8 +157,8 @@ pub mod test {
                             "create-partition: start+size exceeds the block, or size is 0"
                         }
                         Error::Empty => {
-                            "lease: there are no valid bytes to publish,
-            attach, read and others: the host has withdrawn this lease (see released)"
+                            "lease, or access for reading: there are no valid bytes,
+            everything done with a lease: the host has withdrawn it (see released)"
                         }
                         Error::Invalid => {
                             "detach-checked: the contents are not a valid value of this type"
@@ -235,6 +233,16 @@ pub mod test {
                         .finish()
                 }
             }
+            /// Exclusive ownership of a block of memory: there is exactly one handle, so nobody else can write to it or
+            /// publish its contents. It can be handed over to another component:
+            /// - with contents, for example the result of a function: the new owner can read, modify and
+            ///   publish them
+            /// - empty, after `clear`: the new owner gets memory to write to, and never sees what was in
+            ///   there. The host sets the bytes to zero if the next writer is a different component.
+            /// Detach it before. The host treats an attachment of the previous owner like any other one, so
+            /// the block is `busy` for the new one.
+            ///
+            /// Use `lease` to share the contents with others.
             #[derive(Debug)]
             #[repr(transparent)]
             pub struct MemoryBlock {
@@ -277,38 +285,78 @@ pub mod test {
                     };
                 }
             }
-            /// The result of a function which writes to a buffer supplied by the caller.
-            /// The caller lends this buffer exclusively for the duration of the call.
-            pub enum Returned {
-                /// the result is in the buffer of the caller, `detach` told its size
-                InPlace,
-                /// the result is in a different block (typically a lease), e.g. because
-                /// the buffer is too small or because the data already existed
-                Other(MemoryBlock),
-                /// no result: the buffer is too small and the callee doesn't want to
-                /// provide a different one, this size would be sufficient
-                Overflow(Bytes),
+            /// Shared read access to the valid bytes of a block, nobody can change them while a lease exists.
+            #[derive(Debug)]
+            #[repr(transparent)]
+            pub struct Lease {
+                handle: _rt::Resource<Lease>,
             }
-            impl ::core::fmt::Debug for Returned {
+            impl Lease {
+                #[doc(hidden)]
+                pub unsafe fn from_handle(handle: usize) -> Self {
+                    Self {
+                        handle: unsafe { _rt::Resource::from_handle(handle) },
+                    }
+                }
+                #[doc(hidden)]
+                pub fn take_handle(&self) -> usize {
+                    _rt::Resource::take_handle(&self.handle)
+                }
+                #[doc(hidden)]
+                pub fn handle(&self) -> usize {
+                    _rt::Resource::handle(&self.handle)
+                }
+            }
+            unsafe impl _rt::WasmResource for Lease {
+                #[inline]
+                unsafe fn drop(_handle: usize) {
+                    #[link(wasm_import_module = "test:shm/exchange")]
+                    unsafe extern "C" {
+                        #[allow(non_snake_case)]
+                        #[cfg_attr(
+                            target_arch = "wasm32",
+                            link_name = "[resource-drop]lease"
+                        )]
+                        fn testX3AshmX2FexchangeX00X5Bresource_dropX5Dlease(
+                            arg0: *mut u8,
+                        );
+                    }
+                    unsafe {
+                        testX3AshmX2FexchangeX00X5Bresource_dropX5Dlease(
+                            _handle as *mut u8,
+                        )
+                    };
+                }
+            }
+            /// No result: the block of the caller is too small, and the callee can't provide a larger one.
+            /// The call didn't happen: the callee must decide this before any side effect. So the caller can repeat it
+            /// with a larger block, this is why functions which take ownership of a handle (or stream
+            /// or future) return just a `memory-block` instead of `returned`.
+            pub struct Overflow {
+                /// an empty block, typically the one of the caller
+                pub unused: MemoryBlock,
+                /// this size would be sufficient
+                pub required: Bytes,
+            }
+            impl ::core::fmt::Debug for Overflow {
                 fn fmt(
                     &self,
                     f: &mut ::core::fmt::Formatter<'_>,
                 ) -> ::core::fmt::Result {
-                    match self {
-                        Returned::InPlace => f.debug_tuple("Returned::InPlace").finish(),
-                        Returned::Other(e) => {
-                            f.debug_tuple("Returned::Other").field(e).finish()
-                        }
-                        Returned::Overflow(e) => {
-                            f.debug_tuple("Returned::Overflow").field(e).finish()
-                        }
-                    }
+                    f.debug_struct("Overflow")
+                        .field("unused", &self.unused)
+                        .field("required", &self.required)
+                        .finish()
                 }
             }
+            /// The result of a function which writes to memory supplied by the caller: the caller hands over
+            /// an empty block, the callee returns a block with the result. This can be
+            /// any block: the callee can keep the one of the caller to fill it in advance for a later call, and there is no order.
+            /// So blocks are a resource both sides can manage in pools.
+            pub type Returned = ::core::result::Result<MemoryBlock, Overflow>;
             impl MemoryBlock {
                 #[allow(unused_unsafe, clippy::all)]
-                /// construct a memory buffer by size, the handle has read-write rights,
-                /// the start is aligned to 8 bytes
+                /// construct a memory buffer by size, the start is aligned to 8 bytes
                 #[allow(async_fn_in_trait)]
                 pub fn new(size: Bytes) -> Self {
                     unsafe {
@@ -333,40 +381,11 @@ pub mod test {
             }
             impl MemoryBlock {
                 #[allow(unused_unsafe, clippy::all)]
-                /// only useful for shared buffers
-                /// the clone keeps the rights (read-write or read-only) of this handle
-                /// and shares the attach state (busy) with it
-                #[allow(async_fn_in_trait)]
-                pub fn clone(&self) -> MemoryBlock {
-                    unsafe {
-                        #[cfg_attr(not(target_arch = "wasm32"), link(name = "pub_sub"))]
-                        #[link(wasm_import_module = "test:shm/exchange")]
-                        unsafe extern "C" {
-                            #[allow(non_snake_case)]
-                            #[cfg_attr(
-                                target_arch = "wasm32",
-                                link_name = "[method]memory-block.clone"
-                            )]
-                            fn testX3AshmX2FexchangeX00X5BmethodX5Dmemory_blockX2Eclone(
-                                arg0: *mut u8,
-                            ) -> *mut u8;
-                        }
-                        let ret = testX3AshmX2FexchangeX00X5BmethodX5Dmemory_blockX2Eclone(
-                            (self).handle() as *mut u8,
-                        );
-                        MemoryBlock::from_handle(ret as usize)
-                    }
-                }
-            }
-            impl MemoryBlock {
-                #[allow(unused_unsafe, clippy::all)]
-                /// all non-static member functions implicitely borrow a
-                /// memory object as the first argument
                 /// attach memory buffer into linear memory
                 /// Writing is exclusive and reading is shared for each byte of the
-                /// storage, no matter which handle is used: this includes clones,
-                /// partitions and the parent. The result is `busy` if the range
-                /// overlaps an attachment (or lease) which excludes this one.
+                /// storage: this includes leases and partitions. The result is `busy` if there is
+                /// an attachment or lease which excludes this one, or a partition.
+                /// Only the valid bytes can be read, `empty` if there are none.
                 /// The host can limit how many blocks a component has attached for
                 /// reading, this is `busy` as well: detach another one or use `read`.
                 #[allow(async_fn_in_trait)]
@@ -443,7 +462,7 @@ pub mod test {
                 /// detach buffer, consumed bytes have been written/read
                 /// The host might leave the memory accessible, but using it after
                 /// detach is an error.
-                /// After writing, the contents behind the consumed bytes are lost: whoever attaches a lease
+                /// After writing, the contents behind the consumed bytes are lost: whoever attaches it for reading
                 /// can see whole pages, so the host clears the rest of the last one.
                 #[allow(async_fn_in_trait)]
                 pub fn detach(&self, consumed: Bytes) -> () {
@@ -578,6 +597,55 @@ pub mod test {
             }
             impl MemoryBlock {
                 #[allow(unused_unsafe, clippy::all)]
+                /// Forget the contents, for example before handing over an empty block. If there are objects
+                /// inside of the contents consume them before. Fails with `busy` if this block
+                /// can't be written, so afterwards it is ready for any purpose.
+                #[allow(async_fn_in_trait)]
+                pub fn clear(&self) -> ::core::result::Result<(), Error> {
+                    unsafe {
+                        #[repr(align(1))]
+                        struct RetArea([::core::mem::MaybeUninit<u8>; 2]);
+                        let mut ret_area = RetArea(
+                            [::core::mem::MaybeUninit::uninit(); 2],
+                        );
+                        let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                        #[cfg_attr(not(target_arch = "wasm32"), link(name = "pub_sub"))]
+                        #[link(wasm_import_module = "test:shm/exchange")]
+                        unsafe extern "C" {
+                            #[allow(non_snake_case)]
+                            #[cfg_attr(
+                                target_arch = "wasm32",
+                                link_name = "[method]memory-block.clear"
+                            )]
+                            fn testX3AshmX2FexchangeX00X5BmethodX5Dmemory_blockX2Eclear(
+                                arg0: *mut u8,
+                                arg1: *mut u8,
+                            );
+                        }
+                        testX3AshmX2FexchangeX00X5BmethodX5Dmemory_blockX2Eclear(
+                            (self).handle() as *mut u8,
+                            ptr0,
+                        );
+                        let l1 = i32::from(*ptr0.add(0).cast::<u8>());
+                        match l1 {
+                            0 => {
+                                let e = ();
+                                Ok(e)
+                            }
+                            1 => {
+                                let e = {
+                                    let l2 = i32::from(*ptr0.add(1).cast::<u8>());
+                                    Error::_lift(l2 as u8)
+                                };
+                                Err(e)
+                            }
+                            _ => _rt::invalid_enum_discriminant(),
+                        }
+                    }
+                }
+            }
+            impl MemoryBlock {
+                #[allow(unused_unsafe, clippy::all)]
                 /// pre-allocate position inside linear memory:
                 /// get recommended allocation size for this object
                 /// (this adds machine specific alignment padding)
@@ -688,33 +756,27 @@ pub mod test {
             }
             impl MemoryBlock {
                 #[allow(unused_unsafe, clippy::all)]
-                /// call on parent to hand out the sub-range [start, start+size) as a
-                /// memory-block of its own, typically used by shm management components.
-                /// - mode containing `write` requests a read-write partition, otherwise
-                ///   it is read-only (`shared` has no meaning here). A read-only handle
-                ///   can only create read-only partitions (error `read-only`).
-                /// - partitions of the same block (created through any of its clones)
-                ///   are siblings and must not overlap while live (error `overlap`).
-                ///   A partition is live until its last handle (including clones of it)
-                ///   is dropped, then the range is free again. To share a range hand
-                ///   out clones of the partition instead of overlapping partitions.
-                /// - the range must be inside the block and not empty (`out-of-range`).
-                /// - a partition is a block of its own: own size, own attach exclusion
-                ///   (write exclusive, read shared) and own valid/consumed bytes. Its
-                ///   data is the parent's storage, a write through the partition is
-                ///   visible through the parent at offset `start`.
+                /// Hand out the sub-range [start, start+size) as a block of its own, typically used by
+                /// shm management components.
+                /// - this is exclusive as well: the parent can't be attached, leased, read or cleared (`busy`)
+                ///   while it has a partition, only the remaining range can be partitioned
+                /// - partitions of the same block must not overlap (error `overlap`).
+                ///   A partition is live until its handle and everything derived from it (leases and
+                ///   partitions) is dropped, then the range is free again.
+                /// - the range must be inside the block and not empty (`out-of-range`), and nobody uses it
+                ///   (`busy`).
+                /// - a partition has its own size and valid bytes. Its data is the
+                ///   parent's storage, a write through the partition is
+                ///   visible through the parent at offset `start` afterwards.
                 /// - the partition keeps the parent's storage alive even if the parent
                 ///   handle is dropped. Partitions can be partitioned again.
                 /// - on wasm the host maps whole pages, so an unaligned partition also
                 ///   makes its neighbor bytes in these pages visible (accepted leak).
-                /// - the parent can attach the whole block unless this conflicts with
-                ///   an attachment or lease of a partition (`busy`, see attach)
                 #[allow(async_fn_in_trait)]
                 pub fn create_partition(
                     &self,
                     start: Bytes,
                     size: Bytes,
-                    mode: AttachOptions,
                 ) -> ::core::result::Result<MemoryBlock, Error> {
                     unsafe {
                         #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
@@ -728,8 +790,7 @@ pub mod test {
                             [::core::mem::MaybeUninit::uninit(); 2
                                 * ::core::mem::size_of::<*const u8>()],
                         );
-                        let flags0 = mode;
-                        let ptr1 = ret_area.0.as_mut_ptr().cast::<u8>();
+                        let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
                         #[cfg_attr(not(target_arch = "wasm32"), link(name = "pub_sub"))]
                         #[link(wasm_import_module = "test:shm/exchange")]
                         unsafe extern "C" {
@@ -742,34 +803,32 @@ pub mod test {
                                 arg0: *mut u8,
                                 arg1: i32,
                                 arg2: i32,
-                                arg3: i32,
-                                arg4: *mut u8,
+                                arg3: *mut u8,
                             );
                         }
                         testX3AshmX2FexchangeX00X5BmethodX5Dmemory_blockX2Ecreate_partition(
                             (self).handle() as *mut u8,
                             _rt::as_i32(start),
                             _rt::as_i32(size),
-                            (flags0.bits() >> 0) as i32,
-                            ptr1,
+                            ptr0,
                         );
-                        let l2 = i32::from(*ptr1.add(0).cast::<u8>());
-                        match l2 {
+                        let l1 = i32::from(*ptr0.add(0).cast::<u8>());
+                        match l1 {
                             0 => {
                                 let e = {
-                                    let l3 = *ptr1
+                                    let l2 = *ptr0
                                         .add(::core::mem::size_of::<*const u8>())
                                         .cast::<*mut u8>();
-                                    MemoryBlock::from_handle(l3 as usize)
+                                    MemoryBlock::from_handle(l2 as usize)
                                 };
                                 Ok(e)
                             }
                             1 => {
                                 let e = {
-                                    let l4 = i32::from(
-                                        *ptr1.add(::core::mem::size_of::<*const u8>()).cast::<u8>(),
+                                    let l3 = i32::from(
+                                        *ptr0.add(::core::mem::size_of::<*const u8>()).cast::<u8>(),
                                     );
-                                    Error::_lift(l4 as u8)
+                                    Error::_lift(l3 as u8)
                                 };
                                 Err(e)
                             }
@@ -780,15 +839,14 @@ pub mod test {
             }
             impl MemoryBlock {
                 #[allow(unused_unsafe, clippy::all)]
-                /// Publish the valid bytes, as given to `detach` by the last writer: the
-                /// result is a read-only block of this size, and nobody can attach these bytes for writing (`busy`)
-                /// until the last handle to it (including clones and partitions) is
-                /// dropped. So the receiver can rely on unchanging contents, and the
-                /// owner of the storage gets it back for writing afterwards.
-                /// - fails with `busy` while a part of the range is attached for writing
-                /// - needs no write access, a lease of a lease is fine
+                /// Publish the valid bytes, as given to `detach` by the last writer:
+                /// nobody can attach these bytes for writing (`busy`)
+                /// until the last lease is dropped. So the receiver can rely on unchanging
+                /// contents, and the owner gets the block back for writing afterwards.
+                /// - fails with `busy` while it is attached for writing
+                /// - dropping this handle doesn't affect the lease, it keeps the storage alive
                 #[allow(async_fn_in_trait)]
-                pub fn lease(&self) -> ::core::result::Result<MemoryBlock, Error> {
+                pub fn lease(&self) -> ::core::result::Result<Lease, Error> {
                     unsafe {
                         #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
                         #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
@@ -826,7 +884,7 @@ pub mod test {
                                     let l2 = *ptr0
                                         .add(::core::mem::size_of::<*const u8>())
                                         .cast::<*mut u8>();
-                                    MemoryBlock::from_handle(l2 as usize)
+                                    Lease::from_handle(l2 as usize)
                                 };
                                 Ok(e)
                             }
@@ -889,9 +947,9 @@ pub mod test {
                 #[allow(unused_unsafe, clippy::all)]
                 /// Wait until nothing prevents the owner from using this block again:
                 /// there is no attachment or lease of any part of it, and no partition
-                /// created from it. Somebody else can still be faster to attach it.
-                /// The host can withdraw leases which aren't attached to fulfil this, if
-                /// the handle has write access. Using such a lease fails with `empty`.
+                /// created from it.
+                /// The host can withdraw leases which aren't attached to fulfil this.
+                /// Using such a lease fails with `empty`.
                 #[allow(async_fn_in_trait)]
                 pub async fn released(&self) -> () {
                     unsafe {
@@ -975,6 +1033,343 @@ pub mod test {
                     }
                 }
             }
+            impl Lease {
+                #[allow(unused_unsafe, clippy::all)]
+                /// another lease of the same bytes, for a further reader
+                #[allow(async_fn_in_trait)]
+                pub fn clone(&self) -> Lease {
+                    unsafe {
+                        #[cfg_attr(not(target_arch = "wasm32"), link(name = "pub_sub"))]
+                        #[link(wasm_import_module = "test:shm/exchange")]
+                        unsafe extern "C" {
+                            #[allow(non_snake_case)]
+                            #[cfg_attr(
+                                target_arch = "wasm32",
+                                link_name = "[method]lease.clone"
+                            )]
+                            fn testX3AshmX2FexchangeX00X5BmethodX5DleaseX2Eclone(
+                                arg0: *mut u8,
+                            ) -> *mut u8;
+                        }
+                        let ret = testX3AshmX2FexchangeX00X5BmethodX5DleaseX2Eclone(
+                            (self).handle() as *mut u8,
+                        );
+                        Lease::from_handle(ret as usize)
+                    }
+                }
+            }
+            impl Lease {
+                #[allow(unused_unsafe, clippy::all)]
+                /// for reading, see memory-block
+                #[allow(async_fn_in_trait)]
+                pub fn attach(&self) -> ::core::result::Result<MemoryArea, Error> {
+                    unsafe {
+                        #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                        #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                        struct RetArea(
+                            [::core::mem::MaybeUninit<
+                                u8,
+                            >; 3 * ::core::mem::size_of::<*const u8>()],
+                        );
+                        let mut ret_area = RetArea(
+                            [::core::mem::MaybeUninit::uninit(); 3
+                                * ::core::mem::size_of::<*const u8>()],
+                        );
+                        let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                        #[cfg_attr(not(target_arch = "wasm32"), link(name = "pub_sub"))]
+                        #[link(wasm_import_module = "test:shm/exchange")]
+                        unsafe extern "C" {
+                            #[allow(non_snake_case)]
+                            #[cfg_attr(
+                                target_arch = "wasm32",
+                                link_name = "[method]lease.attach"
+                            )]
+                            fn testX3AshmX2FexchangeX00X5BmethodX5DleaseX2Eattach(
+                                arg0: *mut u8,
+                                arg1: *mut u8,
+                            );
+                        }
+                        testX3AshmX2FexchangeX00X5BmethodX5DleaseX2Eattach(
+                            (self).handle() as *mut u8,
+                            ptr0,
+                        );
+                        let l1 = i32::from(*ptr0.add(0).cast::<u8>());
+                        match l1 {
+                            0 => {
+                                let e = {
+                                    let l2 = *ptr0
+                                        .add(::core::mem::size_of::<*const u8>())
+                                        .cast::<*mut u8>();
+                                    let l3 = *ptr0
+                                        .add(2 * ::core::mem::size_of::<*const u8>())
+                                        .cast::<i32>();
+                                    MemoryArea {
+                                        addr: Address::from_handle(l2 as usize),
+                                        size: l3 as u32,
+                                    }
+                                };
+                                Ok(e)
+                            }
+                            1 => {
+                                let e = {
+                                    let l4 = i32::from(
+                                        *ptr0.add(::core::mem::size_of::<*const u8>()).cast::<u8>(),
+                                    );
+                                    Error::_lift(l4 as u8)
+                                };
+                                Err(e)
+                            }
+                            _ => _rt::invalid_enum_discriminant(),
+                        }
+                    }
+                }
+            }
+            impl Lease {
+                #[allow(unused_unsafe, clippy::all)]
+                #[allow(async_fn_in_trait)]
+                pub fn detach(&self) -> () {
+                    unsafe {
+                        #[cfg_attr(not(target_arch = "wasm32"), link(name = "pub_sub"))]
+                        #[link(wasm_import_module = "test:shm/exchange")]
+                        unsafe extern "C" {
+                            #[allow(non_snake_case)]
+                            #[cfg_attr(
+                                target_arch = "wasm32",
+                                link_name = "[method]lease.detach"
+                            )]
+                            fn testX3AshmX2FexchangeX00X5BmethodX5DleaseX2Edetach(
+                                arg0: *mut u8,
+                            );
+                        }
+                        testX3AshmX2FexchangeX00X5BmethodX5DleaseX2Edetach(
+                            (self).handle() as *mut u8,
+                        );
+                    }
+                }
+            }
+            impl Lease {
+                #[allow(unused_unsafe, clippy::all)]
+                /// copy the bytes instead, see memory-block
+                #[allow(async_fn_in_trait)]
+                pub fn read(
+                    &self,
+                    dest: MemoryArea,
+                ) -> ::core::result::Result<(), Error> {
+                    unsafe {
+                        #[repr(align(1))]
+                        struct RetArea([::core::mem::MaybeUninit<u8>; 2]);
+                        let mut ret_area = RetArea(
+                            [::core::mem::MaybeUninit::uninit(); 2],
+                        );
+                        let MemoryArea { addr: addr0, size: size0 } = &dest;
+                        let ptr1 = ret_area.0.as_mut_ptr().cast::<u8>();
+                        #[cfg_attr(not(target_arch = "wasm32"), link(name = "pub_sub"))]
+                        #[link(wasm_import_module = "test:shm/exchange")]
+                        unsafe extern "C" {
+                            #[allow(non_snake_case)]
+                            #[cfg_attr(
+                                target_arch = "wasm32",
+                                link_name = "[method]lease.read"
+                            )]
+                            fn testX3AshmX2FexchangeX00X5BmethodX5DleaseX2Eread(
+                                arg0: *mut u8,
+                                arg1: *mut u8,
+                                arg2: i32,
+                                arg3: *mut u8,
+                            );
+                        }
+                        testX3AshmX2FexchangeX00X5BmethodX5DleaseX2Eread(
+                            (self).handle() as *mut u8,
+                            (addr0).take_handle() as *mut u8,
+                            _rt::as_i32(size0),
+                            ptr1,
+                        );
+                        let l2 = i32::from(*ptr1.add(0).cast::<u8>());
+                        match l2 {
+                            0 => {
+                                let e = ();
+                                Ok(e)
+                            }
+                            1 => {
+                                let e = {
+                                    let l3 = i32::from(*ptr1.add(1).cast::<u8>());
+                                    Error::_lift(l3 as u8)
+                                };
+                                Err(e)
+                            }
+                            _ => _rt::invalid_enum_discriminant(),
+                        }
+                    }
+                }
+            }
+            impl Lease {
+                #[allow(unused_unsafe, clippy::all)]
+                /// A lease of the sub-range [start, start+size), these can overlap.
+                /// `out-of-range` if it is empty or not inside of this lease.
+                #[allow(async_fn_in_trait)]
+                pub fn create_partition(
+                    &self,
+                    start: Bytes,
+                    size: Bytes,
+                ) -> ::core::result::Result<Lease, Error> {
+                    unsafe {
+                        #[cfg_attr(target_pointer_width = "64", repr(align(8)))]
+                        #[cfg_attr(target_pointer_width = "32", repr(align(4)))]
+                        struct RetArea(
+                            [::core::mem::MaybeUninit<
+                                u8,
+                            >; 2 * ::core::mem::size_of::<*const u8>()],
+                        );
+                        let mut ret_area = RetArea(
+                            [::core::mem::MaybeUninit::uninit(); 2
+                                * ::core::mem::size_of::<*const u8>()],
+                        );
+                        let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                        #[cfg_attr(not(target_arch = "wasm32"), link(name = "pub_sub"))]
+                        #[link(wasm_import_module = "test:shm/exchange")]
+                        unsafe extern "C" {
+                            #[allow(non_snake_case)]
+                            #[cfg_attr(
+                                target_arch = "wasm32",
+                                link_name = "[method]lease.create-partition"
+                            )]
+                            fn testX3AshmX2FexchangeX00X5BmethodX5DleaseX2Ecreate_partition(
+                                arg0: *mut u8,
+                                arg1: i32,
+                                arg2: i32,
+                                arg3: *mut u8,
+                            );
+                        }
+                        testX3AshmX2FexchangeX00X5BmethodX5DleaseX2Ecreate_partition(
+                            (self).handle() as *mut u8,
+                            _rt::as_i32(start),
+                            _rt::as_i32(size),
+                            ptr0,
+                        );
+                        let l1 = i32::from(*ptr0.add(0).cast::<u8>());
+                        match l1 {
+                            0 => {
+                                let e = {
+                                    let l2 = *ptr0
+                                        .add(::core::mem::size_of::<*const u8>())
+                                        .cast::<*mut u8>();
+                                    Lease::from_handle(l2 as usize)
+                                };
+                                Ok(e)
+                            }
+                            1 => {
+                                let e = {
+                                    let l3 = i32::from(
+                                        *ptr0.add(::core::mem::size_of::<*const u8>()).cast::<u8>(),
+                                    );
+                                    Error::_lift(l3 as u8)
+                                };
+                                Err(e)
+                            }
+                            _ => _rt::invalid_enum_discriminant(),
+                        }
+                    }
+                }
+            }
+            impl Lease {
+                #[allow(unused_unsafe, clippy::all)]
+                /// see memory-block
+                #[allow(async_fn_in_trait)]
+                pub fn is_checked(&self, schema: &[u8]) -> bool {
+                    let mut _deallocate = wit_bindgen::rt::ArgumentBuffers::new();
+                    unsafe {
+                        let (ptr0, len0) = wit_bindgen::rt::keep_alive(
+                            schema,
+                            &mut _deallocate,
+                        );
+                        #[cfg_attr(not(target_arch = "wasm32"), link(name = "pub_sub"))]
+                        #[link(wasm_import_module = "test:shm/exchange")]
+                        unsafe extern "C" {
+                            #[allow(non_snake_case)]
+                            #[cfg_attr(
+                                target_arch = "wasm32",
+                                link_name = "[method]lease.is-checked"
+                            )]
+                            fn testX3AshmX2FexchangeX00X5BmethodX5DleaseX2Eis_checked(
+                                arg0: *mut u8,
+                                arg1: *mut u8,
+                                arg2: usize,
+                            ) -> i32;
+                        }
+                        let ret = testX3AshmX2FexchangeX00X5BmethodX5DleaseX2Eis_checked(
+                            (self).handle() as *mut u8,
+                            ptr0.cast_mut(),
+                            len0,
+                        );
+                        _rt::bool_lift(ret as u8)
+                    }
+                }
+            }
+            impl Lease {
+                #[allow(unused_unsafe, clippy::all)]
+                #[allow(async_fn_in_trait)]
+                pub fn minimum_size(&self) -> Bytes {
+                    unsafe {
+                        #[cfg_attr(not(target_arch = "wasm32"), link(name = "pub_sub"))]
+                        #[link(wasm_import_module = "test:shm/exchange")]
+                        unsafe extern "C" {
+                            #[allow(non_snake_case)]
+                            #[cfg_attr(
+                                target_arch = "wasm32",
+                                link_name = "[method]lease.minimum-size"
+                            )]
+                            fn testX3AshmX2FexchangeX00X5BmethodX5DleaseX2Eminimum_size(
+                                arg0: *mut u8,
+                            ) -> i32;
+                        }
+                        let ret = testX3AshmX2FexchangeX00X5BmethodX5DleaseX2Eminimum_size(
+                            (self).handle() as *mut u8,
+                        );
+                        ret as u32
+                    }
+                }
+            }
+            impl Lease {
+                #[allow(unused_unsafe, clippy::all)]
+                #[allow(async_fn_in_trait)]
+                pub fn layout(&self) -> BlockLayout {
+                    unsafe {
+                        #[repr(align(4))]
+                        struct RetArea([::core::mem::MaybeUninit<u8>; 16]);
+                        let mut ret_area = RetArea(
+                            [::core::mem::MaybeUninit::uninit(); 16],
+                        );
+                        let ptr0 = ret_area.0.as_mut_ptr().cast::<u8>();
+                        #[cfg_attr(not(target_arch = "wasm32"), link(name = "pub_sub"))]
+                        #[link(wasm_import_module = "test:shm/exchange")]
+                        unsafe extern "C" {
+                            #[allow(non_snake_case)]
+                            #[cfg_attr(
+                                target_arch = "wasm32",
+                                link_name = "[method]lease.layout"
+                            )]
+                            fn testX3AshmX2FexchangeX00X5BmethodX5DleaseX2Elayout(
+                                arg0: *mut u8,
+                                arg1: *mut u8,
+                            );
+                        }
+                        testX3AshmX2FexchangeX00X5BmethodX5DleaseX2Elayout(
+                            (self).handle() as *mut u8,
+                            ptr0,
+                        );
+                        let l1 = *ptr0.add(0).cast::<i32>();
+                        let l2 = *ptr0.add(4).cast::<i32>();
+                        let l3 = *ptr0.add(8).cast::<i32>();
+                        let l4 = i32::from(*ptr0.add(12).cast::<u8>());
+                        BlockLayout {
+                            size: l1 as u32,
+                            valid: l2 as u32,
+                            alignment: l3 as u32,
+                            prefer_attach: _rt::bool_lift(l4 as u8),
+                        }
+                    }
+                }
+            }
         }
         #[allow(dead_code, async_fn_in_trait, unused_imports, clippy::all)]
         pub mod pub_sub {
@@ -983,6 +1378,7 @@ pub mod test {
             static __FORCE_SECTION_REF: fn() = super::super::super::__link_custom_section_describing_imports;
             use super::super::super::_rt;
             pub type MemoryBlock = super::super::super::test::shm::exchange::MemoryBlock;
+            pub type Lease = super::super::super::test::shm::exchange::Lease;
             pub type Bytes = super::super::super::test::shm::exchange::Bytes;
             pub type Error = super::super::super::test::shm::exchange::Error;
             /// a factory for streams
@@ -1072,7 +1468,7 @@ pub mod test {
             }
             impl Subscriber {
                 #[allow(unused_unsafe, clippy::all)]
-                /// Subscribers receive memory handles, everything published from now on.
+                /// Subscribers receive leases of everything published from now on.
                 /// Up to `queue` unread messages are kept for a slow subscriber, then
                 /// the oldest one is lost for each new one. So 1 (or 0) means: only the latest.
                 /// All queues together can't keep more messages than there are buffers.
@@ -1080,7 +1476,7 @@ pub mod test {
                 pub fn get_stream(
                     &self,
                     queue: u32,
-                ) -> wit_bindgen::rt::async_support::StreamReader<MemoryBlock> {
+                ) -> wit_bindgen::rt::async_support::StreamReader<Lease> {
                     unsafe {
                         #[cfg_attr(not(target_arch = "wasm32"), link(name = "pub_sub"))]
                         #[link(wasm_import_module = "test:shm/pub-sub")]
@@ -1101,7 +1497,7 @@ pub mod test {
                         );
                         wit_bindgen::rt::async_support::StreamReader::new(
                             ret,
-                            &<MemoryBlock as super::super::super::wit_stream::StreamPayload>::VTABLE,
+                            &<Lease as super::super::super::wit_stream::StreamPayload>::VTABLE,
                         )
                     }
                 }
@@ -1191,7 +1587,7 @@ pub mod test {
                 pub fn get_stream(
                     &self,
                     queue: u32,
-                ) -> wit_bindgen::rt::async_support::StreamReader<MemoryBlock> {
+                ) -> wit_bindgen::rt::async_support::StreamReader<Lease> {
                     unsafe {
                         #[cfg_attr(not(target_arch = "wasm32"), link(name = "pub_sub"))]
                         #[link(wasm_import_module = "test:shm/pub-sub")]
@@ -1212,7 +1608,7 @@ pub mod test {
                         );
                         wit_bindgen::rt::async_support::StreamReader::new(
                             ret,
-                            &<MemoryBlock as super::super::super::wit_stream::StreamPayload>::VTABLE,
+                            &<Lease as super::super::super::wit_stream::StreamPayload>::VTABLE,
                         )
                     }
                 }
@@ -1221,7 +1617,7 @@ pub mod test {
                 #[allow(unused_unsafe, clippy::all)]
                 /// Get a buffer to write to. If there is none the oldest unread messages are
                 /// removed from the queues. This waits while all buffers are in use,
-                /// that is until all subscribers dropped their handles to one of them
+                /// that is until all subscribers dropped their leases of one of them
                 /// (or a publisher drops its buffer without publishing it).
                 #[allow(async_fn_in_trait)]
                 pub async fn allocate(&self) -> MemoryBlock {
@@ -1273,10 +1669,8 @@ pub mod test {
             }
             impl Publisher {
                 #[allow(unused_unsafe, clippy::all)]
-                /// Send a lease of the valid bytes to all subscribers. This doesn't have to
-                /// be a buffer from `allocate`: existing data is forwarded without a copy.
-                /// This never waits for a subscriber. All queued messages get delivered, even if the
-                /// publisher is dropped before.
+                /// Send a lease of the valid bytes to all subscribers. This never waits for a subscriber.
+                /// All queued messages get delivered, even if the publisher is dropped before.
                 /// Fails like `lease`, e.g. if the buffer is still attached (`busy`).
                 #[allow(async_fn_in_trait)]
                 pub async fn publish(
@@ -1332,6 +1726,37 @@ pub mod test {
                                         _ => _rt::invalid_enum_discriminant(),
                                     }
                                 },
+                            )
+                            .await
+                    }
+                }
+            }
+            impl Publisher {
+                #[allow(unused_unsafe, clippy::all)]
+                /// Send existing data, for example from a different publisher, without a copy.
+                #[allow(async_fn_in_trait)]
+                pub async fn forward(&self, value: Lease) -> () {
+                    unsafe {
+                        #[cfg_attr(not(target_arch = "wasm32"), link(name = "pub_sub"))]
+                        #[link(wasm_import_module = "test:shm/pub-sub")]
+                        unsafe extern "C" {
+                            #[allow(non_snake_case)]
+                            #[cfg_attr(
+                                target_arch = "wasm32",
+                                link_name = "[method]publisher.forward"
+                            )]
+                            fn testX3AshmX2Fpub_subX00X5BmethodX5DpublisherX2Eforward(
+                                arg0: *mut u8,
+                                arg1: *mut u8,
+                            ) -> *mut u8;
+                        }
+                        let wait_for = testX3AshmX2Fpub_subX00X5BmethodX5DpublisherX2Eforward(
+                            (self).handle() as *mut u8,
+                            (value).take_handle() as *mut u8,
+                        ) as usize;
+                        wit_bindgen::rt::async_support::await_result(
+                                wait_for,
+                                move || {},
                             )
                             .await
                     }
@@ -1505,13 +1930,13 @@ pub mod wit_stream {
     #[doc(hidden)]
     #[allow(unused_unsafe)]
     pub mod vtable0 {
-        unsafe fn lift(ptr: *mut u8) -> super::super::test::shm::pub_sub::MemoryBlock {
+        unsafe fn lift(ptr: *mut u8) -> super::super::test::shm::pub_sub::Lease {
             unsafe {
                 let l0 = *ptr.add(0).cast::<*mut u8>();
-                super::super::test::shm::exchange::MemoryBlock::from_handle(l0 as usize)
+                super::super::test::shm::exchange::Lease::from_handle(l0 as usize)
             }
         }
-        unsafe fn lower(value: super::super::test::shm::pub_sub::MemoryBlock, ptr: *mut u8) {
+        unsafe fn lower(value: super::super::test::shm::pub_sub::Lease, ptr: *mut u8) {
             unsafe {
                 *ptr.add(0).cast::<*mut u8>() = (value).take_handle() as *mut u8;
             }
@@ -1520,9 +1945,9 @@ pub mod wit_stream {
             unsafe {}
         }
         pub static VTABLE: wit_bindgen::rt::async_support::StreamVtable<
-            super::super::test::shm::pub_sub::MemoryBlock,
+            super::super::test::shm::pub_sub::Lease,
         > = wit_bindgen::rt::async_support::StreamVtable::<
-            super::super::test::shm::pub_sub::MemoryBlock,
+            super::super::test::shm::pub_sub::Lease,
         > {
             layout: unsafe {
                 ::core::alloc::Layout::from_size_align_unchecked(
@@ -1533,7 +1958,7 @@ pub mod wit_stream {
             lift: Some(lift),
             lower: Some(lower),
         };
-        impl super::StreamPayload for super::super::test::shm::pub_sub::MemoryBlock {
+        impl super::StreamPayload for super::super::test::shm::pub_sub::Lease {
             const VTABLE: &'static wit_bindgen::rt::async_support::StreamVtable<Self> = &VTABLE;
         }
     }
@@ -1554,46 +1979,55 @@ pub mod wit_stream {
 )]
 #[doc(hidden)]
 #[allow(clippy::octal_escapes)]
-pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 1777] = *b"\
-\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xf4\x0c\x01A\x02\x01\
-A\x07\x01B3\x04\0\x07address\x03\x01\x01y\x04\0\x05bytes\x03\0\x01\x01r\x02\x05s\
+pub static __WIT_BINDGEN_COMPONENT_TYPE: [u8; 2208] = *b"\
+\0asm\x0d\0\x01\0\0\x19\x16wit-component-encoding\x04\0\x07\xa3\x10\x01A\x02\x01\
+A\x08\x01BI\x04\0\x07address\x03\x01\x01y\x04\0\x05bytes\x03\0\x01\x01r\x02\x05s\
 tart\x02\x03end\x02\x04\0\x12initialized-region\x03\0\x03\x01i\0\x01r\x02\x04add\
 r\x05\x04size\x02\x04\0\x0bmemory-area\x03\0\x06\x01n\x02\x05write\x06shared\x04\
 \0\x0eattach-options\x03\0\x08\x01m\x09\x0ano-storage\x04busy\x0awrong-size\x08i\
 nternal\x09read-only\x07overlap\x0cout-of-range\x05empty\x07invalid\x04\0\x05err\
 or\x03\0\x0a\x01r\x04\x04size\x02\x05valid\x02\x09alignment\x02\x0dprefer-attach\
-\x7f\x04\0\x0cblock-layout\x03\0\x0c\x04\0\x0cmemory-block\x03\x01\x01i\x0e\x01q\
-\x03\x08in-place\0\0\x05other\x01\x0f\0\x08overflow\x01\x02\0\x04\0\x08returned\x03\
-\0\x10\x01@\x01\x04size\x02\0\x0f\x04\0\x19[constructor]memory-block\x01\x12\x01\
-h\x0e\x01@\x01\x04self\x13\0\x0f\x04\0\x1a[method]memory-block.clone\x01\x14\x01\
-j\x01\x07\x01\x0b\x01@\x02\x04self\x13\x03opt\x09\0\x15\x04\0\x1b[method]memory-\
-block.attach\x01\x16\x01@\x02\x04self\x13\x08consumed\x02\x01\0\x04\0\x1b[method\
-]memory-block.detach\x01\x17\x01p}\x01j\0\x01\x0b\x01@\x03\x04self\x13\x08consum\
-ed\x02\x06schema\x18\0\x19\x04\0#[method]memory-block.detach-checked\x01\x1a\x01\
-@\x02\x04self\x13\x06schema\x18\0\x7f\x04\0\x1f[method]memory-block.is-checked\x01\
-\x1b\x01@\x01\x04self\x13\0\x02\x04\0![method]memory-block.minimum-size\x01\x1c\x01\
-@\x02\x05county\x04size\x02\0\x02\x04\0![static]memory-block.optimum-size\x01\x1d\
-\x01@\x01\x06buffer\x07\0\x19\x04\0\x20[static]memory-block.add-storage\x01\x1e\x01\
-j\x01\x0f\x01\x0b\x01@\x04\x04self\x13\x05start\x02\x04size\x02\x04mode\x09\0\x1f\
-\x04\0%[method]memory-block.create-partition\x01\x20\x01@\x01\x04self\x13\0\x1f\x04\
-\0\x1a[method]memory-block.lease\x01!\x01@\x01\x04self\x13\0\x0d\x04\0\x1b[metho\
-d]memory-block.layout\x01\"\x01C\x01\x04self\x13\x01\0\x04\0\x1d[method]memory-b\
-lock.released\x01#\x01@\x02\x04self\x13\x04dest\x07\0\x19\x04\0\x19[method]memor\
-y-block.read\x01$\x03\0\x11test:shm/exchange\x05\0\x02\x03\0\0\x0cmemory-block\x02\
-\x03\0\0\x05bytes\x02\x03\0\0\x05error\x01B\x1d\x02\x03\x02\x01\x01\x04\0\x0cmem\
-ory-block\x03\0\0\x02\x03\x02\x01\x02\x04\0\x05bytes\x03\0\x02\x02\x03\x02\x01\x03\
-\x04\0\x05error\x03\0\x04\x04\0\x0asubscriber\x03\x01\x04\0\x09publisher\x03\x01\
-\x01h\x06\x01i\x01\x01f\x01\x09\x01@\x02\x04self\x08\x05queuey\0\x0a\x04\0\x1d[m\
-ethod]subscriber.get-stream\x01\x0b\x01i\x06\x01@\x01\x08original\x08\0\x0c\x04\0\
-\x18[static]subscriber.clone\x01\x0d\x01i\x07\x01@\x02\x08elementsy\x0celement-s\
-ize\x03\0\x0e\x04\0\x16[constructor]publisher\x01\x0f\x01h\x07\x01@\x01\x04self\x10\
-\0\x0c\x04\0\x1d[method]publisher.subscribers\x01\x11\x01@\x02\x04self\x10\x05qu\
-euey\0\x0a\x04\0\x1c[method]publisher.get-stream\x01\x12\x01C\x01\x04self\x10\0\x09\
-\x04\0\x1a[method]publisher.allocate\x01\x13\x01j\0\x01\x05\x01C\x02\x04self\x10\
-\x05value\x09\0\x14\x04\0\x19[method]publisher.publish\x01\x15\x03\0\x10test:shm\
-/pub-sub\x05\x04\x04\0\x0ftest:shm/client\x04\0\x0b\x0c\x01\0\x06client\x03\0\0\0\
-G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.264.0\x10wit-bindge\
-n-rust\x060.64.1";
+\x7f\x04\0\x0cblock-layout\x03\0\x0c\x04\0\x0cmemory-block\x03\x01\x04\0\x05leas\
+e\x03\x01\x01i\x0e\x01r\x02\x06unused\x10\x08required\x02\x04\0\x08overflow\x03\0\
+\x11\x01j\x01\x10\x01\x12\x04\0\x08returned\x03\0\x13\x01@\x01\x04size\x02\0\x10\
+\x04\0\x19[constructor]memory-block\x01\x15\x01h\x0e\x01j\x01\x07\x01\x0b\x01@\x02\
+\x04self\x16\x03opt\x09\0\x17\x04\0\x1b[method]memory-block.attach\x01\x18\x01@\x02\
+\x04self\x16\x08consumed\x02\x01\0\x04\0\x1b[method]memory-block.detach\x01\x19\x01\
+p}\x01j\0\x01\x0b\x01@\x03\x04self\x16\x08consumed\x02\x06schema\x1a\0\x1b\x04\0\
+#[method]memory-block.detach-checked\x01\x1c\x01@\x02\x04self\x16\x06schema\x1a\0\
+\x7f\x04\0\x1f[method]memory-block.is-checked\x01\x1d\x01@\x01\x04self\x16\0\x1b\
+\x04\0\x1a[method]memory-block.clear\x01\x1e\x01@\x01\x04self\x16\0\x02\x04\0![m\
+ethod]memory-block.minimum-size\x01\x1f\x01@\x02\x05county\x04size\x02\0\x02\x04\
+\0![static]memory-block.optimum-size\x01\x20\x01@\x01\x06buffer\x07\0\x1b\x04\0\x20\
+[static]memory-block.add-storage\x01!\x01j\x01\x10\x01\x0b\x01@\x03\x04self\x16\x05\
+start\x02\x04size\x02\0\"\x04\0%[method]memory-block.create-partition\x01#\x01i\x0f\
+\x01j\x01$\x01\x0b\x01@\x01\x04self\x16\0%\x04\0\x1a[method]memory-block.lease\x01\
+&\x01@\x01\x04self\x16\0\x0d\x04\0\x1b[method]memory-block.layout\x01'\x01C\x01\x04\
+self\x16\x01\0\x04\0\x1d[method]memory-block.released\x01(\x01@\x02\x04self\x16\x04\
+dest\x07\0\x1b\x04\0\x19[method]memory-block.read\x01)\x01h\x0f\x01@\x01\x04self\
+*\0$\x04\0\x13[method]lease.clone\x01+\x01@\x01\x04self*\0\x17\x04\0\x14[method]\
+lease.attach\x01,\x01@\x01\x04self*\x01\0\x04\0\x14[method]lease.detach\x01-\x01\
+@\x02\x04self*\x04dest\x07\0\x1b\x04\0\x12[method]lease.read\x01.\x01@\x03\x04se\
+lf*\x05start\x02\x04size\x02\0%\x04\0\x1e[method]lease.create-partition\x01/\x01\
+@\x02\x04self*\x06schema\x1a\0\x7f\x04\0\x18[method]lease.is-checked\x010\x01@\x01\
+\x04self*\0\x02\x04\0\x1a[method]lease.minimum-size\x011\x01@\x01\x04self*\0\x0d\
+\x04\0\x14[method]lease.layout\x012\x03\0\x11test:shm/exchange\x05\0\x02\x03\0\0\
+\x0cmemory-block\x02\x03\0\0\x05lease\x02\x03\0\0\x05bytes\x02\x03\0\0\x05error\x01\
+B\"\x02\x03\x02\x01\x01\x04\0\x0cmemory-block\x03\0\0\x02\x03\x02\x01\x02\x04\0\x05\
+lease\x03\0\x02\x02\x03\x02\x01\x03\x04\0\x05bytes\x03\0\x04\x02\x03\x02\x01\x04\
+\x04\0\x05error\x03\0\x06\x04\0\x0asubscriber\x03\x01\x04\0\x09publisher\x03\x01\
+\x01h\x08\x01i\x03\x01f\x01\x0b\x01@\x02\x04self\x0a\x05queuey\0\x0c\x04\0\x1d[m\
+ethod]subscriber.get-stream\x01\x0d\x01i\x08\x01@\x01\x08original\x0a\0\x0e\x04\0\
+\x18[static]subscriber.clone\x01\x0f\x01i\x09\x01@\x02\x08elementsy\x0celement-s\
+ize\x05\0\x10\x04\0\x16[constructor]publisher\x01\x11\x01h\x09\x01@\x01\x04self\x12\
+\0\x0e\x04\0\x1d[method]publisher.subscribers\x01\x13\x01@\x02\x04self\x12\x05qu\
+euey\0\x0c\x04\0\x1c[method]publisher.get-stream\x01\x14\x01i\x01\x01C\x01\x04se\
+lf\x12\0\x15\x04\0\x1a[method]publisher.allocate\x01\x16\x01j\0\x01\x07\x01C\x02\
+\x04self\x12\x05value\x15\0\x17\x04\0\x19[method]publisher.publish\x01\x18\x01C\x02\
+\x04self\x12\x05value\x0b\x01\0\x04\0\x19[method]publisher.forward\x01\x19\x03\0\
+\x10test:shm/pub-sub\x05\x05\x04\0\x0ftest:shm/client\x04\0\x0b\x0c\x01\0\x06cli\
+ent\x03\0\0\0G\x09producers\x01\x0cprocessed-by\x02\x0dwit-component\x070.264.0\x10\
+wit-bindgen-rust\x060.64.1";
 #[cfg(not(target_family = "wasm"))]
 const _: () = {
     #[unsafe(export_name = "__wit_bindgen_world_testX3AshmX2Fclient")]

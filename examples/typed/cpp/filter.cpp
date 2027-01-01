@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <numeric>
 #include <string>
+#include <utility>
 
 namespace flat = wit::flat;
 // not the struct for copying, which has the same name
@@ -71,7 +72,7 @@ uint32_t Version() { return 1; }
 
 wit::Task<std::expected<Reply<flat::List<float>>, CallError>>
 Ramp(uint32_t count, float step, Output<flat::List<float>> result) {
-  // the size is known: this function insists on the buffer of the caller
+  // the size is known, so ask the caller for a larger buffer instead of creating one
   const uint32_t required = 8 + 4 * count;
   if (result.capacity() < required)
     co_return result.Overflow(required);
@@ -109,7 +110,7 @@ std::expected<Reply<FlatSums>, CallError> Sums(Input<FlatTables> argument, Outpu
   });
 }
 
-wit::Task<std::expected<Reply<flat::String>, CallError>>
+wit::Task<std::expected<Owned<flat::String>, CallError>>
 Gather(std::tuple<Stream<flat::String>, std::optional<Future<flat::String>>> parts,
        Output<flat::String> result) {
   auto &[words, last] = parts;
@@ -127,16 +128,16 @@ Gather(std::tuple<Stream<flat::String>, std::optional<Future<flat::String>>> par
   co_return result.Fill([&](flat::Writer &w, flat::String &text) { return w.Set(text, all); });
 }
 
-static wit::Task<void> send(wit::FutureWriter<MemoryBlock> writer, MemoryBlock block) {
+static wit::Task<void> send(wit::FutureWriter<Lease> writer, Lease block) {
   // false if the caller isn't interested
   co_await writer.write(std::move(block));
 }
 
 wit::Task<std::tuple<uint32_t, Future<flat::String>>> Delayed(Input<flat::String> text) {
   const auto count = static_cast<uint32_t>(view(text)->view().size());
-  auto [writer, reader] = wit::future_new<MemoryBlock>();
+  auto [writer, reader] = wit::future_new<Lease>();
   // stays leased after the end of this call
-  wit::spawn(send(std::move(writer), text.ToBlock().into_memory_block()));
+  wit::spawn(send(std::move(writer), text.ToBlock().into_lease()));
   co_return std::tuple<uint32_t, Future<flat::String>>(count, std::move(reader));
 }
 
@@ -147,7 +148,7 @@ void Pause(bool active) {
     wit::backpressure_dec();
 }
 
-wit::Task<std::expected<Reply<flat::List<FlatEvent>>, CallError>>
+wit::Task<std::expected<Owned<flat::List<FlatEvent>>, CallError>>
 Watch(Input<flat::List<float>> samples, wit::FutureReader<float> limit_reader, Checks checks,
       Output<flat::List<FlatEvent>> result) {
   // already accessible while this waits
@@ -191,7 +192,20 @@ Watch(Input<flat::List<float>> samples, wit::FutureReader<float> limit_reader, C
   });
 }
 
-Accumulator::Accumulator(Input<flat::List<float>> start) {
+// both are large enough, otherwise this aborts
+static Block<flat::List<float>> no_samples() {
+  return std::move(Buffer(16).Fill<flat::List<float>>([](flat::Writer &, auto &) { return true; }).value());
+}
+
+static Owned<flat::List<uint32_t>> prepare(Buffer buffer, size_t count) {
+  auto value = std::move(buffer).Write<flat::List<uint32_t>>([&](flat::Writer &w, auto &list) {
+    return w.Copy(list, std::vector{static_cast<uint32_t>(count)});
+  });
+  return std::move(value.value());
+}
+
+Accumulator::Accumulator(Input<flat::List<float>> start)
+    : latest_(no_samples()), prepared_(prepare(Buffer(16), view(start)->size())) {
   auto access = view(start);
   all_.assign(access->begin(), access->end());
 }
@@ -210,12 +224,12 @@ Accumulator::Samples(Output<flat::List<float>> result) {
   return result.Fill([&](flat::Writer &w, flat::List<float> &list) { return w.Copy(list, all_); });
 }
 
-std::expected<Reply<flat::List<float>>, CallError>
-Accumulator::Latest(Output<flat::List<float>> result) {
-  // ignores the buffer of the caller
-  if (latest_.has_value())
-    return latest_->Clone();
-  return result.Fill([](flat::Writer &, flat::List<float> &) { return true; }); // empty
+Block<flat::List<float>> Accumulator::Latest() { return latest_.Clone(); }
+
+std::expected<Reply<flat::List<uint32_t>>, CallError>
+Accumulator::PreviousCount(Output<flat::List<uint32_t>> result) {
+  // keeps the buffer of this call for the next one
+  return std::exchange(prepared_, prepare(std::move(result).into_buffer(), all_.size()));
 }
 
 } // namespace exports::test::typed::analysis

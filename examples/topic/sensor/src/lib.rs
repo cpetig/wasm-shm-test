@@ -36,7 +36,7 @@ impl Guest for Sensor {
         while let Some(block) = more.next().await {
             // the subscribers would refuse invalid data, but there is no need to bother them
             if block.read(|_| ()).is_ok() {
-                topic.forward(block).await.expect("nobody can write to it");
+                topic.forward(block).await;
                 count += 1;
             }
         }

@@ -1,7 +1,7 @@
 //! A faulty producer writes to a buffer after publishing it, the contents of the lease must not
 //! change. This holds with `--detach=strict`, or with `--lease=protect` in every mode
 //! (`make run-boundary`). It fails with `--detach=keep` alone, which relies on correct producers.
-use wasm_shm::{Address, AttachOptions, MemoryArea, MemoryBlock};
+use wasm_shm::{Address, AttachOptions, Lease, MemoryArea, MemoryBlock};
 
 const PAGE: u32 = 4096;
 const GOOD: u8 = 1;
@@ -25,10 +25,10 @@ fn produce(block: &MemoryBlock, count: u32) -> *mut u8 {
 }
 
 /// what a receiver sees, attached and copied
-fn check(lease: &MemoryBlock, count: u32, what: &str) {
-    let data = attach(lease, AttachOptions::empty());
+fn check(lease: &Lease, count: u32, what: &str) {
+    let data = lease.attach().unwrap().addr.take_handle() as *const u8;
     let good = (0..count as usize).all(|i| unsafe { data.add(i).read_volatile() } == GOOD);
-    lease.detach(0);
+    lease.detach();
     let mut copy = vec![0u8; count as usize];
     let addr = unsafe { Address::from_handle(copy.as_mut_ptr() as usize as _) };
     lease.read(MemoryArea { addr, size: count }).unwrap();
@@ -54,7 +54,7 @@ fn main() {
     // two partitions in the same page: the mapping of one reaches the other
     let block = MemoryBlock::new(PAGE);
     let half = PAGE / 2;
-    let part = |start| block.create_partition(start, half, AttachOptions::WRITE).unwrap();
+    let part = |start| block.create_partition(start, half).unwrap();
     let (first, second) = (part(0), part(half));
     produce(&first, half);
     let lease = first.lease().unwrap();

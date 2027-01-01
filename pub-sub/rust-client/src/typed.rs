@@ -1,34 +1,46 @@
 //! Memory blocks with typed (flat) contents.
 //!
-//! This is the runtime part of the `shared_memory` option of wit-bindgen. The caller of a
-//! function creates arguments with [`Buffer::fill`], lends a [`Buffer`] for the result and looks
-//! at it with [`Block::read`]. The implementation of a function gets each argument as [`Input`]
-//! and an [`Output`] to create the [`Reply`].
+//! This is the runtime part of the `shared_memory` option of wit-bindgen. There are two ways to pass a value:
 //!
-//! The storage always belongs to whoever created the [`Buffer`]. A [`Block`] only leases it for
-//! reading: the contents can't change while a `Block` exists, and the owner can write to the
-//! buffer again once all of them are dropped.
+//! - A [`Block`] is a lease: shared read access, the contents can't change while it exists. This is
+//!   used for arguments (create them with [`Buffer::fill`]) and for the elements of a [`Stream`] or [`Future`].
+//!   The storage belongs to whoever created the [`Buffer`], who can write to it again once all
+//!   leases are dropped.
+//! - [`Owned`] hands over the storage together with the value, this is the result of a function. In
+//!   exchange the caller hands over an empty [`Buffer`], so that nobody has to allocate memory for each call.
+//!   As all buffers are equivalent, both sides can keep them in a [`Pool`].
+//!
+//! The implementation of a function gets each argument as [`Input`], and an [`Output`] to create the
+//! [`Reply`].
+//!
+//! A method with the result `borrow<T>` in WIT lends a value which belongs to the resource, this is a
+//! [`Borrowed`] for the caller.
 //!
 //! A `stream<T>` in WIT becomes a [`Stream`] of blocks. A [`Topic`] creates such streams and sends
 //! the same block to all of them.
-use crate::{Address, AttachOptions, Error, MemoryArea, MemoryBlock, Publisher, Returned};
+use crate::{
+    Address, AttachOptions, BlockLayout, Error, Lease, MemoryArea, MemoryBlock, Overflow, Publisher,
+    Returned,
+};
 use flat::{Checker, Creator, Flat, View};
 use std::cell::OnceCell;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use wit_bindgen::{FutureReader, StreamReader};
 
 /// What can go wrong when passing data in shared memory
 #[derive(Debug)]
 pub enum CallError {
-    /// The host couldn't attach, lease or read the block. `Error::Busy` for a [`Buffer`] means
-    /// that a [`Block`] created from it is still in use.
+    /// The host couldn't attach, lease or read the block. `Error::Busy` for a [`Buffer`] or [`Owned`]
+    /// means that a [`Block`] created from it is still in use.
     Attach(Error),
     /// the value couldn't be written
     Flat(flat::Error),
     /// the contents of the block are not a valid value of this type
     Invalid,
-    /// the buffer is too small for the result and the callee didn't provide a larger one,
-    /// this size would be sufficient
+    /// The callee asks for a buffer of this size again and again, normally a larger one is
+    /// provided automatically
     Overflow(u32),
 }
 
@@ -60,16 +72,72 @@ impl std::fmt::Display for CallError {
 
 impl std::error::Error for CallError {}
 
+/// Read access to the contents of a block, either by its owner or by a lease
+trait Source {
+    fn attach(&self) -> Result<MemoryArea, Error>;
+    fn detach(&self);
+    fn copy_to(&self, dest: MemoryArea) -> Result<(), Error>;
+    fn is_checked(&self, schema: &[u8]) -> bool;
+    fn minimum_size(&self) -> u32;
+    fn layout(&self) -> BlockLayout;
+}
+
+impl Source for Lease {
+    fn attach(&self) -> Result<MemoryArea, Error> {
+        Lease::attach(self)
+    }
+    fn detach(&self) {
+        Lease::detach(self)
+    }
+    fn copy_to(&self, dest: MemoryArea) -> Result<(), Error> {
+        self.read(dest)
+    }
+    fn is_checked(&self, schema: &[u8]) -> bool {
+        Lease::is_checked(self, schema)
+    }
+    fn minimum_size(&self) -> u32 {
+        Lease::minimum_size(self)
+    }
+    fn layout(&self) -> BlockLayout {
+        Lease::layout(self)
+    }
+}
+
+impl Source for MemoryBlock {
+    fn attach(&self) -> Result<MemoryArea, Error> {
+        MemoryBlock::attach(self, AttachOptions::SHARED)
+    }
+    fn detach(&self) {
+        // shared: nothing gets consumed
+        MemoryBlock::detach(self, 0)
+    }
+    fn copy_to(&self, dest: MemoryArea) -> Result<(), Error> {
+        self.read(dest)
+    }
+    fn is_checked(&self, schema: &[u8]) -> bool {
+        MemoryBlock::is_checked(self, schema)
+    }
+    fn minimum_size(&self) -> u32 {
+        MemoryBlock::minimum_size(self)
+    }
+    fn layout(&self) -> BlockLayout {
+        MemoryBlock::layout(self)
+    }
+}
+
 /// Attach and get the address as a pointer.
 ///
 /// Storage is taken from what the component donated with [`MemoryBlock::add_storage`]. If this
 /// isn't sufficient the linear memory grows, bypassing the allocator. The host reuses storage
 /// after `detach`, so this ends once there is room for all simultaneous attachments.
-fn attach(block: &MemoryBlock, options: AttachOptions) -> Result<(*mut u8, usize), Error> {
-    let area = match block.attach(options) {
+fn attach(
+    block: &(impl Source + ?Sized),
+    attach: impl Fn() -> Result<MemoryArea, Error>,
+) -> Result<(*mut u8, usize), Error> {
+    let area = match attach() {
         Err(Error::NoStorage) => {
             grow_storage(block.minimum_size())?;
-            block.attach(options)?
+            attach()?
         }
         other => other?,
     };
@@ -118,15 +186,15 @@ impl Contents<'_> {
 }
 
 /// Read access to a block containing a `T`: either attached (until dropped) or a copy
-pub struct ReadGuard<'a, T: Copy> {
-    block: &'a MemoryBlock,
+struct ReadGuard<'a, T: Copy> {
+    block: &'a dyn Source,
     contents: Contents<'a>,
     phantom: PhantomData<T>,
 }
 
 impl<'a, T: Flat> ReadGuard<'a, T> {
     /// Get access and make sure that the contents are valid, so that looking at them can't fail afterwards
-    pub fn new(block: &'a MemoryBlock) -> Result<Self, CallError> {
+    fn new(block: &'a dyn Source) -> Result<Self, CallError> {
         let layout = block.layout();
         // a copy of a less aligned partition would have a different alignment
         let contents = if layout.prefer_attach || layout.alignment < 8 {
@@ -153,9 +221,9 @@ impl<'a, T: Flat> ReadGuard<'a, T> {
         }
     }
 
-    fn copy(block: &MemoryBlock, size: u32) -> Result<Contents<'a>, Error> {
+    fn copy(block: &dyn Source, size: u32) -> Result<Contents<'a>, Error> {
         let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
-        block.read(MemoryArea {
+        block.copy_to(MemoryArea {
             // Safety: an address is just a number
             addr: unsafe { Address::from_handle(buffer.as_mut_ptr() as usize as _) },
             size,
@@ -163,15 +231,15 @@ impl<'a, T: Flat> ReadGuard<'a, T> {
         Ok(Contents::Copied(buffer, size as usize))
     }
 
-    fn attach(block: &'a MemoryBlock) -> Result<Contents<'a>, Error> {
-        let (addr, size) = attach(block, AttachOptions::SHARED)?;
+    fn attach(block: &'a dyn Source) -> Result<Contents<'a>, Error> {
+        let (addr, size) = attach(block, || block.attach())?;
         // Safety: the host mapped this area for us, all writers are excluded until we detach
         Ok(Contents::Attached(unsafe {
             std::slice::from_raw_parts(addr, size)
         }))
     }
 
-    pub fn view(&self) -> View<'_, T> {
+    fn view(&self) -> View<'_, T> {
         View::new(self.contents.bytes())
     }
 }
@@ -179,8 +247,7 @@ impl<'a, T: Flat> ReadGuard<'a, T> {
 impl<T: Copy> Drop for ReadGuard<'_, T> {
     fn drop(&mut self) {
         if let Contents::Attached(_) = self.contents {
-            // shared: nothing gets consumed
-            self.block.detach(0);
+            self.block.detach();
         }
     }
 }
@@ -218,7 +285,8 @@ fn write<T: Flat, F>(block: &MemoryBlock, f: F) -> Result<(), CallError>
 where
     F: for<'a> FnOnce(Creator<'a, T>) -> Result<View<'a, T>, flat::Error>,
 {
-    let (addr, size) = attach(block, AttachOptions::WRITE | AttachOptions::SHARED)?;
+    let options = AttachOptions::WRITE | AttachOptions::SHARED;
+    let (addr, size) = attach(block, || block.attach(options))?;
     let guard = WriteGuard { block, addr, size };
     // Safety: the host mapped this area exclusively for us until we detach
     let view = f(Creator::new(unsafe {
@@ -232,7 +300,7 @@ where
     Ok(guard.finish::<T>(valid)?)
 }
 
-/// Shared memory to write to
+/// Memory to write to, it belongs to us until we hand it over
 #[derive(Debug)]
 pub struct Buffer(MemoryBlock);
 
@@ -241,14 +309,30 @@ impl Buffer {
         Self(MemoryBlock::new(size))
     }
 
-    /// Write a value in place and publish it. This buffer can be used again as soon as the
-    /// result (and all of its clones) is dropped, until then the error is `Error::Busy`.
+    /// Size in bytes
+    pub fn capacity(&self) -> u32 {
+        self.0.layout().size
+    }
+
+    /// Write a value in place and publish it, for example as an argument. This buffer can be used again
+    /// as soon as the result (and all of its clones) is dropped, until then the error is `Error::Busy`.
     pub fn fill<T: Flat, F>(&mut self, f: F) -> Result<Block<T>, CallError>
     where
         F: for<'a> FnOnce(Creator<'a, T>) -> Result<View<'a, T>, flat::Error>,
     {
         write(&self.0, f)?;
-        Ok(Block::from_memory_block(self.0.lease()?))
+        Ok(Block::from_lease(self.0.lease()?))
+    }
+
+    /// Write a value in place. The value takes over the buffer, an error returns it.
+    pub fn write<T: Flat, F>(self, f: F) -> Result<Owned<T>, (Self, CallError)>
+    where
+        F: for<'a> FnOnce(Creator<'a, T>) -> Result<View<'a, T>, flat::Error>,
+    {
+        match write(&self.0, f) {
+            Ok(()) => Ok(Owned::from_memory_block(self.0)),
+            Err(e) => Err((self, e)),
+        }
     }
 
     /// Wait until this buffer can be used again, see [`Buffer::fill`]
@@ -263,17 +347,6 @@ impl Buffer {
     pub fn into_memory_block(self) -> MemoryBlock {
         self.0
     }
-
-    /// Used by generated code: the result of a call which got this buffer
-    #[doc(hidden)]
-    pub fn receive<T: Copy>(&mut self, returned: Returned) -> Result<Block<T>, CallError> {
-        match returned {
-            // checks that the callee doesn't write any longer
-            Returned::InPlace => Ok(Block::from_memory_block(self.0.lease()?)),
-            Returned::Other(block) => Ok(Block::from_memory_block(block)),
-            Returned::Overflow(size) => Err(CallError::Overflow(size)),
-        }
-    }
 }
 
 impl From<MemoryBlock> for Buffer {
@@ -282,17 +355,124 @@ impl From<MemoryBlock> for Buffer {
     }
 }
 
-/// Read-only shared memory containing a `T`. Cloning it doesn't copy the contents.
-pub struct Block<T: Copy> {
-    block: MemoryBlock,
+/// Buffers for the results of functions. A call hands over one of them and returns another one with the
+/// result, which comes back to the pool when this [`Owned`] is dropped. So after some calls
+/// there are enough buffers of a sufficient size, independent of the order.
+#[derive(Clone, Debug)]
+pub struct Pool(Arc<PoolState>);
+
+#[derive(Debug)]
+struct PoolState {
+    /// Size of new buffers, smaller ones aren't kept. This grows if it isn't sufficient.
+    size: AtomicU32,
+    free: Mutex<Vec<Buffer>>,
+}
+
+impl Pool {
+    /// `size` in bytes of a typical result, buffers are created on demand
+    pub fn new(size: u32) -> Self {
+        Self(Arc::new(PoolState {
+            size: AtomicU32::new(size.max(1)),
+            free: Default::default(),
+        }))
+    }
+
+    /// Get an empty buffer: one which nobody reads any more, or a new one
+    pub fn take(&self) -> Buffer {
+        let size = self.0.size.load(Ordering::Relaxed);
+        let mut free = self.0.free.lock().unwrap();
+        free.retain(|buffer| buffer.capacity() >= size);
+        // fails while there is a lease
+        let position = free.iter().rposition(|buffer| buffer.0.clear().is_ok());
+        match position {
+            Some(position) => free.remove(position),
+            None => Buffer::new(size),
+        }
+    }
+
+    /// Keep a buffer for later
+    pub fn put(&self, buffer: Buffer) {
+        self.0.free.lock().unwrap().push(buffer);
+    }
+
+    /// Number of buffers in the pool, some of them can still be leased
+    pub fn len(&self) -> usize {
+        self.0.free.lock().unwrap().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// From now on results need this size
+    fn grow(&self, size: u32) {
+        self.0.size.fetch_max(size, Ordering::Relaxed);
+    }
+
+    /// Used by generated code: the result of a call which can't be repeated
+    #[doc(hidden)]
+    pub fn receive<T: Copy>(&self, block: MemoryBlock) -> Owned<T> {
+        self.grow(block.layout().size);
+        Owned {
+            block: Some(block),
+            pool: Some(self.clone()),
+            phantom: PhantomData,
+        }
+    }
+
+    /// Used by generated code: call a function until the buffer is large enough
+    #[doc(hidden)]
+    pub fn call(&self) -> Call<'_> {
+        Call {
+            pool: self,
+            attempts: 0,
+        }
+    }
+}
+
+/// See [`Pool::call`]
+#[doc(hidden)]
+pub struct Call<'a> {
+    pool: &'a Pool,
+    attempts: u32,
+}
+
+impl Call<'_> {
+    pub fn buffer(&mut self) -> MemoryBlock {
+        self.attempts += 1;
+        self.pool.take().0
+    }
+
+    /// `None`: the call didn't happen, repeat it with a larger buffer
+    pub fn finish<T: Copy>(&mut self, returned: Returned) -> Option<Result<Owned<T>, CallError>> {
+        // once is sufficient, unless the data changes meanwhile
+        const LIMIT: u32 = 4;
+        match returned {
+            Ok(block) => Some(Ok(self.pool.receive(block))),
+            Err(Overflow { unused, required }) => {
+                self.pool.grow(required);
+                self.pool.put(Buffer(unused));
+                (self.attempts >= LIMIT).then_some(Err(CallError::Overflow(required)))
+            }
+        }
+    }
+}
+
+/// A value of type `T` together with the memory it is in. Nobody else can change it, or
+/// has access to it unless we [`lease`](Owned::lease) it.
+pub struct Owned<T: Copy> {
+    /// only `None` inside of `drop`
+    block: Option<MemoryBlock>,
+    pool: Option<Pool>,
     phantom: PhantomData<fn() -> T>,
 }
 
-impl<T: Copy> Block<T> {
-    /// The contents are checked by [`Block::read`]
+impl<T: Copy> Owned<T> {
+    /// The contents are checked by [`Owned::read`]
     pub fn from_memory_block(block: MemoryBlock) -> Self {
         Self {
-            block,
+            block: Some(block),
+            pool: None,
             phantom: PhantomData,
         }
     }
@@ -302,43 +482,139 @@ impl<T: Copy> Block<T> {
     where
         T: Flat,
     {
-        let guard = ReadGuard::new(&self.block)?;
+        let guard = ReadGuard::new(self.as_memory_block())?;
         Ok(f(guard.view()))
     }
 
-    pub fn as_memory_block(&self) -> &MemoryBlock {
-        &self.block
+    /// Share the contents, for example to pass them to another function. The memory can be used
+    /// for something else after the last lease is dropped, a [`Pool`] takes care of this.
+    pub fn lease(&self) -> Result<Block<T>, CallError> {
+        Ok(Block::from_lease(self.as_memory_block().lease()?))
     }
 
-    pub fn into_memory_block(self) -> MemoryBlock {
-        self.block
+    pub fn as_memory_block(&self) -> &MemoryBlock {
+        self.block.as_ref().expect("not dropped")
+    }
+
+    /// Hand over the value, for example as the result of a function
+    pub fn into_memory_block(mut self) -> MemoryBlock {
+        self.block.take().expect("not dropped")
+    }
+
+    /// Use the memory for something else
+    pub fn into_buffer(self) -> Buffer {
+        Buffer(self.into_memory_block())
+    }
+}
+
+impl<T: Copy> Drop for Owned<T> {
+    fn drop(&mut self) {
+        if let (Some(block), Some(pool)) = (self.block.take(), &self.pool) {
+            pool.put(Buffer(block));
+        }
+    }
+}
+
+impl<T: Copy> std::fmt::Debug for Owned<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Owned").field(&self.block).finish()
+    }
+}
+
+/// Shared read access to a block containing a `T`. Cloning it doesn't copy the contents.
+pub struct Block<T: Copy> {
+    lease: Lease,
+    phantom: PhantomData<fn() -> T>,
+}
+
+impl<T: Copy> Block<T> {
+    /// The contents are checked by [`Block::read`]
+    pub fn from_lease(lease: Lease) -> Self {
+        Self {
+            lease,
+            phantom: PhantomData,
+        }
+    }
+
+    /// Look at the contents in place, after checking them
+    pub fn read<R>(&self, f: impl FnOnce(View<'_, T>) -> R) -> Result<R, CallError>
+    where
+        T: Flat,
+    {
+        let guard = ReadGuard::new(&self.lease)?;
+        Ok(f(guard.view()))
+    }
+
+    pub fn as_lease(&self) -> &Lease {
+        &self.lease
+    }
+
+    pub fn into_lease(self) -> Lease {
+        self.lease
     }
 }
 
 impl<T: Copy> Clone for Block<T> {
     fn clone(&self) -> Self {
-        Self::from_memory_block(self.block.clone())
+        Self::from_lease(self.lease.clone())
     }
 }
 
 impl<T: Copy> std::fmt::Debug for Block<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("Block").field(&self.block).finish()
+        f.debug_tuple("Block").field(&self.lease).finish()
+    }
+}
+
+/// The result `borrow<T>` of a method: read access to a value which belongs to the resource. So it
+/// can't outlive the resource, and the resource can't change the value meanwhile.
+pub struct Borrowed<'a, T: Copy> {
+    block: Block<T>,
+    phantom: PhantomData<&'a ()>,
+}
+
+impl<T: Copy> Borrowed<'_, T> {
+    /// Used by generated code
+    #[doc(hidden)]
+    pub fn new(lease: Lease) -> Self {
+        Self {
+            block: Block::from_lease(lease),
+            phantom: PhantomData,
+        }
+    }
+
+    /// Look at the contents in place, after checking them
+    pub fn read<R>(&self, f: impl FnOnce(View<'_, T>) -> R) -> Result<R, CallError>
+    where
+        T: Flat,
+    {
+        self.block.read(f)
+    }
+
+    /// Pass the value to another function. Don't keep a clone of it: the resource needs its memory.
+    pub fn as_block(&self) -> &Block<T> {
+        &self.block
+    }
+}
+
+impl<T: Copy> std::fmt::Debug for Borrowed<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Borrowed").field(&self.block).finish()
     }
 }
 
 /// An argument of an exported function. Nothing is attached or copied before [`Input::view`].
 pub struct Input<'a, T: Copy> {
-    block: &'a MemoryBlock,
+    lease: &'a Lease,
     guard: OnceCell<ReadGuard<'a, T>>,
 }
 
 impl<'a, T: Copy> Input<'a, T> {
     /// Used by generated code
     #[doc(hidden)]
-    pub fn new(block: &'a MemoryBlock) -> Self {
+    pub fn new(lease: &'a Lease) -> Self {
         Self {
-            block,
+            lease,
             guard: OnceCell::new(),
         }
     }
@@ -361,7 +637,7 @@ impl<'a, T: Copy> Input<'a, T> {
         let guard = match self.guard.get() {
             Some(guard) => guard,
             None => {
-                let guard = ReadGuard::new(self.block)?;
+                let guard = ReadGuard::new(self.lease)?;
                 self.guard.get_or_init(|| guard)
             }
         };
@@ -371,94 +647,106 @@ impl<'a, T: Copy> Input<'a, T> {
     /// Keep the argument after the call, or pass it on, without copying the contents.
     /// The caller can't reuse its buffer before this block is dropped.
     pub fn to_block(&self) -> Block<T> {
-        Block::from_memory_block(self.block.clone())
+        Block::from_lease(self.lease.clone())
     }
 }
 
-/// Where an exported function creates its result: the buffer of the caller, which is lent
-/// exclusively for the duration of the call.
-pub struct Output<'a, T: Copy> {
-    block: &'a MemoryBlock,
+/// An empty buffer for the result of an exported function, it belongs to the function now.
+/// So use it for the result with [`Output::fill`], or keep it ([`Output::into_buffer`]) and return
+/// any other [`Owned`] value.
+pub struct Output<T: Copy> {
+    buffer: Buffer,
     phantom: PhantomData<fn() -> T>,
 }
 
-impl<'a, T: Copy> Output<'a, T> {
+impl<T: Copy> Output<T> {
     /// Used by generated code
     #[doc(hidden)]
-    pub fn new(block: &'a MemoryBlock) -> Self {
+    pub fn new(block: MemoryBlock) -> Self {
         Self {
-            block,
+            buffer: Buffer(block),
             phantom: PhantomData,
         }
     }
 
     /// Size of the buffer
     pub fn capacity(&self) -> u32 {
-        self.block.layout().size
+        self.buffer.capacity()
     }
 
     /// Write the result in place. If the buffer of the caller is too small `f` is called again
-    /// with larger ones, so it should only write the value and do nothing else.
-    pub fn fill<F>(self, mut f: F) -> Result<Reply<T>, CallError>
+    /// with larger ones, so it should only write the value and do nothing else. The caller keeps the larger
+    /// one for its next calls.
+    ///
+    /// The result is the [`Reply`], or the [`Owned`] value for a function which can't be repeated.
+    pub fn fill<F, R: From<Owned<T>>>(self, mut f: F) -> Result<R, CallError>
     where
         T: Flat,
         F: for<'b> FnMut(Creator<'b, T>) -> Result<View<'b, T>, flat::Error>,
     {
         const TOO_SMALL: CallError = CallError::Flat(flat::Error::BufferTooSmall);
-        match write(self.block, &mut f) {
-            Err(CallError::Flat(flat::Error::BufferTooSmall)) => {}
-            other => return other.map(|()| Reply(Returned::InPlace, PhantomData)),
-        }
-        let mut size = self.capacity().max(2048);
+        let mut buffer = self.buffer;
+        let mut size = buffer.capacity().max(2048);
         loop {
-            size = size.checked_mul(2).ok_or(TOO_SMALL)?;
-            // only the lease remains, the storage is freed when the receiver drops it
-            match Buffer::new(size).fill(&mut f) {
-                Err(CallError::Flat(flat::Error::BufferTooSmall)) => {}
-                other => return Ok(other?.into()),
+            match buffer.write(&mut f) {
+                Ok(value) => return Ok(value.into()),
+                Err((_, CallError::Flat(flat::Error::BufferTooSmall))) => {}
+                Err((_, e)) => return Err(e),
             }
+            size = size.checked_mul(2).ok_or(TOO_SMALL)?;
+            buffer = Buffer::new(size);
         }
     }
 
-    /// Refuse to create the result, `required` is the size of a sufficient buffer
-    pub fn overflow(self, required: u32) -> Reply<T> {
-        Reply(Returned::Overflow(required), PhantomData)
+    /// Keep the buffer, for example to prepare the result of a later call
+    pub fn into_buffer(self) -> Buffer {
+        self.buffer
     }
 
-    /// Pass the buffer of the caller on to a different function
-    pub fn as_buffer(&self) -> Buffer {
-        Buffer(self.block.clone())
+    /// The buffer is too small, `required` is the size of a sufficient one. The caller repeats the call with
+    /// a larger one, so this function must not have changed anything yet.
+    pub fn overflow(self, required: u32) -> Reply<T> {
+        Reply::Overflow(self.buffer, required)
     }
 }
 
-/// The result of an exported function. Create it with [`Output::fill`], or from any [`Block`]
-/// to forward existing data.
-pub struct Reply<T: Copy>(Returned, PhantomData<fn() -> T>);
+/// The result of an exported function. Create it with [`Output::fill`], or from any [`Owned`] value.
+pub enum Reply<T: Copy> {
+    Value(Owned<T>),
+    /// An unused buffer and the required size, see [`Output::overflow`]
+    Overflow(Buffer, u32),
+}
 
 impl<T: Copy> Reply<T> {
     /// Used by generated code
     #[doc(hidden)]
     pub fn into_returned(self) -> Returned {
-        self.0
+        match self {
+            Reply::Value(value) => Ok(value.into_memory_block()),
+            Reply::Overflow(buffer, required) => Err(Overflow {
+                unused: buffer.0,
+                required,
+            }),
+        }
     }
 }
 
-impl<T: Copy> From<Block<T>> for Reply<T> {
-    fn from(value: Block<T>) -> Self {
-        Self(Returned::Other(value.block), PhantomData)
+impl<T: Copy> From<Owned<T>> for Reply<T> {
+    fn from(value: Owned<T>) -> Self {
+        Reply::Value(value)
     }
 }
 
 /// A `stream<T>` in shared memory: each element is a [`Block`], perhaps shared with other
 /// subscribers of the same [`Topic`].
 pub struct Stream<T: Copy> {
-    reader: StreamReader<MemoryBlock>,
+    reader: StreamReader<Lease>,
     phantom: PhantomData<fn() -> T>,
 }
 
 impl<T: Copy> Stream<T> {
     /// Used by generated code, the contents are checked by [`Block::read`]
-    pub fn new(reader: StreamReader<MemoryBlock>) -> Self {
+    pub fn new(reader: StreamReader<Lease>) -> Self {
         Self {
             reader,
             phantom: PhantomData,
@@ -468,10 +756,10 @@ impl<T: Copy> Stream<T> {
     /// Wait for the next element, `None` after the end of the stream. The publisher can't reuse the
     /// memory before the block is dropped.
     pub async fn next(&mut self) -> Option<Block<T>> {
-        self.reader.next().await.map(Block::from_memory_block)
+        self.reader.next().await.map(Block::from_lease)
     }
 
-    pub fn into_inner(self) -> StreamReader<MemoryBlock> {
+    pub fn into_inner(self) -> StreamReader<Lease> {
         self.reader
     }
 }
@@ -484,16 +772,16 @@ impl<T: Copy> std::fmt::Debug for Stream<T> {
 
 /// A `future<T>` in shared memory: the value is a [`Block`]
 pub struct Future<T: Copy> {
-    reader: FutureReader<MemoryBlock>,
+    reader: FutureReader<Lease>,
     phantom: PhantomData<fn() -> T>,
 }
 
 impl<T: Copy> Future<T> {
     /// Used by generated code, the contents are checked by [`Block::read`].
     ///
-    /// To send a value create a future of a [`MemoryBlock`] with the generated `wit_future::new`,
-    /// and write [`Block::into_memory_block`].
-    pub fn new(reader: FutureReader<MemoryBlock>) -> Self {
+    /// To send a value create a future of a [`Lease`] with the generated `wit_future::new`,
+    /// and write [`Block::into_lease`].
+    pub fn new(reader: FutureReader<Lease>) -> Self {
         Self {
             reader,
             phantom: PhantomData,
@@ -502,10 +790,10 @@ impl<T: Copy> Future<T> {
 
     /// Wait for the value
     pub async fn get(self) -> Block<T> {
-        Block::from_memory_block(self.reader.await)
+        Block::from_lease(self.reader.await)
     }
 
-    pub fn into_inner(self) -> FutureReader<MemoryBlock> {
+    pub fn into_inner(self) -> FutureReader<Lease> {
         self.reader
     }
 }
@@ -555,7 +843,7 @@ impl<T: Flat> Topic<T> {
     }
 
     /// Send existing data, for example from a different topic, without copying it
-    pub async fn forward(&self, block: Block<T>) -> Result<(), CallError> {
-        Ok(self.publisher.publish(block.block).await?)
+    pub async fn forward(&self, block: Block<T>) {
+        self.publisher.forward(block.lease).await
     }
 }
