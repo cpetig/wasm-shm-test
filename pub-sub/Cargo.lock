@@ -398,7 +398,7 @@ dependencies = [
 [[package]]
 name = "wasm-encoder"
 version = "0.264.0"
-source = "git+https://github.com/cpetig/wasm-tools?branch=symmetric#c4e07656dadb69fce17b075dc8e6d91852c73b43"
+source = "git+https://github.com/cpetig/wasm-tools?branch=symmetric#2494c06245f62e198b80b85134a2c2eb5a24e801"
 dependencies = [
  "leb128fmt",
  "wasmparser",
@@ -407,7 +407,7 @@ dependencies = [
 [[package]]
 name = "wasm-metadata"
 version = "0.264.0"
-source = "git+https://github.com/cpetig/wasm-tools?branch=symmetric#c4e07656dadb69fce17b075dc8e6d91852c73b43"
+source = "git+https://github.com/cpetig/wasm-tools?branch=symmetric#2494c06245f62e198b80b85134a2c2eb5a24e801"
 dependencies = [
  "anyhow",
  "indexmap",
@@ -428,7 +428,7 @@ dependencies = [
 [[package]]
 name = "wasmparser"
 version = "0.264.0"
-source = "git+https://github.com/cpetig/wasm-tools?branch=symmetric#c4e07656dadb69fce17b075dc8e6d91852c73b43"
+source = "git+https://github.com/cpetig/wasm-tools?branch=symmetric#2494c06245f62e198b80b85134a2c2eb5a24e801"
 dependencies = [
  "bitflags",
  "hashbrown",
@@ -497,7 +497,7 @@ dependencies = [
 [[package]]
 name = "wit-component"
 version = "0.264.0"
-source = "git+https://github.com/cpetig/wasm-tools?branch=symmetric#c4e07656dadb69fce17b075dc8e6d91852c73b43"
+source = "git+https://github.com/cpetig/wasm-tools?branch=symmetric#2494c06245f62e198b80b85134a2c2eb5a24e801"
 dependencies = [
  "anyhow",
  "bitflags",
@@ -515,7 +515,7 @@ dependencies = [
 [[package]]
 name = "wit-parser"
 version = "0.264.0"
-source = "git+https://github.com/cpetig/wasm-tools?branch=symmetric#c4e07656dadb69fce17b075dc8e6d91852c73b43"
+source = "git+https://github.com/cpetig/wasm-tools?branch=symmetric#2494c06245f62e198b80b85134a2c2eb5a24e801"
 dependencies = [
  "anyhow",
  "hashbrown",
