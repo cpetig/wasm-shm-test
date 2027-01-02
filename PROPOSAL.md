@@ -204,7 +204,7 @@ several hops or readers, with borrowed values, or with permanent mappings. That 
   values with handles. A mapping can't become a GC object, so the host would create these from a lease, and drop it immediately, as
   the collector has no fixed time for this ([#752](https://github.com/WebAssembly/component-model/issues/752)). Guests which only read don't
   need this copy: an experiment compiles GC instructions into loads from a block, for the canonical types of #773
-  ([gcview](https://github.com/cpetig/wasm-shm-test/tree/main/gcview), its basic types are tested on a Cortex-M4 as well).
+  ([gcview](https://github.com/cpetig/wasm-shm-test/tree/main/gcview), tested on a Cortex-M4 as well).
 
 ## Open points
 

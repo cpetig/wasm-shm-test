@@ -65,5 +65,6 @@ i32 values as the reference, so calls from another component need the same care.
 ## Files
 
 `gcview.mjs` pass and verifier, `schema.mjs` GC types of a WIT type, `consumer.wat` example, `test.mjs` and `schema-test.mjs` tests, `blocks.txt`
-blocks and verdicts of `flat-types-rust` for them (written by `writer/`: `cargo run > ../blocks.txt`), `synth-test.mjs` the same example
-compiled by synth and run in QEMU or on an STM32F429 (`board/`, with `BOARD=1`, this overwrites its firmware), `wat.mjs` a tiny assembler used only by the tests.
+blocks and verdicts of `flat-types-rust` for them (written by `writer/`: `cargo run > ../blocks.txt`), `synth-test.mjs` this example,
+`variants.wat` and guests for random types, compiled by synth and run in QEMU or on an STM32F429 (`board/`, with `BOARD=1`, this overwrites its firmware),
+`values.mjs` and `wat.mjs` random values and a tiny assembler, used only by the tests.

@@ -93,8 +93,37 @@ about one cycle each. Removing the second check of the index and keeping locals 
 
 **Since 2 January 2027** the pass supports variants and lists with a fixed length, and `checkBlock` checks the WIT type. Tested with V8's real GC:
 6 blocks written by `flat-types-rust` (among them `reading` and `table` of `examples/typed`), and 3200 random values of 400 random types. 1800 damaged blocks get
-the same verdict as in Rust. synth 0.92.2 compiles `ref.test`, `ref.cast`, `br_on_cast_fail` and `br_table` on a variant for the Cortex-M4F. This
-code was **not run**, neither in QEMU nor on the board.
+the same verdict as in Rust.
+
+The same with synth 0.92.2, `synth-test.mjs` has three suites (names as arguments select some of them):
+
+| suite | guest | QEMU | board |
+|---|---|---|---|
+| `readings` | `consumer.wat`, see above | 33,313 calls | 33,313 calls |
+| `samples` | `variants.wat`: a `variant`, an `option` and a `list<f32, 3>`, with all kinds of casts | 42,644 calls | 42,644 calls |
+| `random` | generated guests which read each part of a random type | 240 types, 10,955 calls | 24 types, 1000 calls |
+
+All of them have the same results and traps as V8. `random` only reads verified blocks, and has no `f64`: synth refuses it
+for the Cortex-M4F, whose FPU has single precision. `TYPES=n` changes the number of types for each of the 12 configurations.
+
+Cycles for a list of 8 samples (471 bytes, copying it takes 742 cycles), measured as above. `table` to `on_fail` are different ways to find out the case of a
+variant with 5 cases, here it is the fourth one:
+
+| | synth, `none` | synth, `software` | C |
+|---|---|---|---|
+| `kind`: only the discriminant | 135 | 141 | 26 |
+| `table`: `br_table` and `ref.cast` | 224 | 248 | 40 |
+| `test`: a chain of `ref.test` | 272 | 315 | 40 |
+| `on_cast`: a chain of `br_on_cast` | 241 | 275 | 40 |
+| `on_fail`: a chain of `br_on_cast_fail` | 458 | 492 | 40 |
+| `comment_len`: `option<string>` | 132 | 151 | 29 |
+| `message_byte` | 190 | 214 | 39 |
+| `time` | 160 | 171 | 30 |
+| `position`: element of a `list<f32, 3>` | 115 | 121 | 29 |
+| `all`: `table` for 8 samples | 1541 | 1744 | 209 |
+
+`on_fail` looks up the sample again for each case, so its number isn't just the price of the cast. The time of `table` doesn't depend on the case, the
+chains get longer with each one. The loop is about 7 to 8 times slower than C, as with the other types.
 
 Lists with a fixed length have the same GC type as other lists. The layout is known for each field and element by the schema, and the pass rejects
 types which would need both. The reasons are in [DESIGN.md](../DESIGN.md#languages-with-a-garbage-collector). There is no adapter yet, it has to check
