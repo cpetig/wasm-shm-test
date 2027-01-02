@@ -169,3 +169,4 @@ for (const [why, body, re] of [
 console.log('rejections: ok');
 const low = lower(gc); writeFileSync(new URL('consumer.lowered.wasm', import.meta.url), low);
 console.log(`sizes: ${gc.length} bytes with GC, ${low.length} lowered`);
+await import('./schema-test.mjs');

@@ -1,0 +1,11 @@
+# Writes blocks.txt, the reference for the tests of gcview
+[package]
+name = "gcview-writer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+flat = { path = "../../flat-types-rust" }

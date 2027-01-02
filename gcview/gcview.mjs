@@ -1,13 +1,16 @@
 #!/usr/bin/env node
 // Lowers GC "view" types to flat data (WebAssembly/component-model#398) in a separate memory.
 //
-//   node gcview.mjs in.wasm out.wasm [--index 1|2|4] [--unaligned]
+//   node gcview.mjs in.wasm out.wasm [--index 1|2|4] [--unaligned] [--schema <hex>]..
 //
 // Flat data in the added memory "blocks":
 //   record      fields in order, C layout
 //   list/string { delta: IDX, length: IDX }, data at (address of the pair) + delta, unsigned
 // A reference to a record becomes its i32 address, one to an array two i32: address of the elements and length,
 // as in the canonical ABI. They are read from the pair once, by the instruction which reads the field or element.
+//   list<T, N>  the elements, in place
+//   variant     discriminant, payload at the same position for all cases
+// A reference to a variant is its address as well. Casting it to one of the cases compares the discriminant.
 // Everything is aligned as in the component model's canonical ABI, the pair like its IDX.
 // Records and pairs are stored inline in their parent, so reading a record only computes an address.
 //
@@ -15,6 +18,7 @@
 // Rejected: everything that could let a view escape or that needs a header (see README.md).
 import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { gcTypes, parseSchema } from './schema.mjs';
 
 const fail = m => { throw new Error('gcview: ' + m); };
 const uleb = n => { const o = []; do { let b = n % 128; n = Math.floor(n / 128); if (n) b |= 128; o.push(b); } while (n); return o; };
@@ -42,42 +46,94 @@ function storageType(r) {
 }
 
 function parseTypes(r) {
-  const types = [];
-  const comp = c => {
-    if (c === 0x50 || c === 0x4f) { if (r.u32()) fail('subtypes with a supertype are not supported'); c = r.u8(); }
-    const field = () => { const type = storageType(r); return { type, mut: r.u8() === 1 }; };
-    const list = f => Array.from({ length: r.u32() }, f);
-    if (c === 0x60) return { kind: 'func', params: list(() => storageType(r)), results: list(() => storageType(r)) };
-    if (c === 0x5f) return { kind: 'struct', fields: list(field) };
-    if (c === 0x5e) return { kind: 'array', elem: field() };
+  const types = [], list = f => Array.from({ length: r.u32() }, f);
+  const comp = (start, members) => {
+    let c = r.u8(), supers = [], final = true;
+    if (c === 0x50 || c === 0x4f) { final = c === 0x4f; supers = list(() => r.u32()); c = r.u8(); }
+    const field = () => { const type = storageType(r); return { type, mut: r.u8() === 1 }; }, common = { final, supers, start, members };
+    if (c === 0x60) return { kind: 'func', params: list(() => storageType(r)), results: list(() => storageType(r)), ...common };
+    if (c === 0x5f) return { kind: 'struct', fields: list(field), ...common };
+    if (c === 0x5e) return { kind: 'array', elem: field(), ...common };
     fail('unknown type form 0x' + c.toString(16));
   };
-  for (let n = r.u32(); n--;) { const c = r.u8(); if (c === 0x4e) for (let k = r.u32(); k--;) types.push(comp(r.u8())); else types.push(comp(c)); }
+  for (let n = r.u32(); n--;) {
+    const start = types.length; let members = 1;
+    if (r.b[r.p] === 0x4e) { r.u8(); members = r.u32(); }
+    for (let k = members; k--;) types.push(comp(start, members));
+  }
   return types;
 }
 
-/** Sizes, alignments and field offsets of the flat representation. */
-export function layouts(types, index) {
+/** Equal types get the same number, even if they are declared more than once. */
+function canonical(types) {
+  const ids = new Map(), out = [];
+  const number = key => { if (!ids.has(key)) ids.set(key, ids.size); return ids.get(key); };
+  for (let i = 0; i < types.length; i += types[i].members) {
+    const index = k => k >= i ? 'rec' + (k - i) : out[k];
+    const type = t => t.num ?? [t.nullable, t.ht.idx === undefined ? 'abs' + t.ht.abs : index(t.ht.idx)], field = f => [type(f.type), f.mut];
+    const group = JSON.stringify(types.slice(i, i + types[i].members).map(t => [t.kind, t.final, t.supers.map(index),
+      t.kind === 'func' ? [t.params.map(type), t.results.map(type)] : t.kind === 'array' ? field(t.elem) : t.fields.map(field)]));
+    for (let k = 0; k < types[i].members; k++) out.push(number(k + group));
+  }
+  return out;
+}
+
+// A variant is a rec group: an open struct with just the discriminant, and a final subtype for each case, which can have a payload
+function isVariant(types, i) {
+  const [base, ...cases] = types.slice(i, i + types[i].members), TAG = [0x78, 0x77, 0x7f];
+  const starts = t => t.kind === 'struct' && TAG.includes(t.fields[0]?.type.num) && !t.fields[0].mut && t.fields[0].type.num === base.fields[0].type.num;
+  return cases.length > 0 && base.kind === 'struct' && starts(base) && base.fields.length === 1 && !base.final && !base.supers.length
+    && cases.every(c => starts(c) && c.final && c.supers.length === 1 && c.supers[0] === i && c.fields.length <= 2);
+}
+
+/** Sizes, alignments and field offsets of the flat representation. `schemas` are the WIT types of all blocks,
+ *  only needed for lists with a fixed length: these have the same GC type as other lists. */
+export function layouts(types, index, schemas = []) {
+  const wit = gcTypes(schemas.map(s => parseSchema(s))), shift = types.length;
+  const move = t => t.num !== undefined ? t : { ...t, ht: { idx: t.ht.idx + shift } };
+  const all = [...types, ...wit.map(t => ({ ...t, start: t.start + shift, supers: t.supers.map(s => s + shift), fields: t.fields?.map(f => ({ ...f, type: move(f.type) })), elem: t.elem && { ...t.elem, type: move(t.elem.type) } }))];
+  const ids = canonical(all), inline = new Map();
+  for (let i = shift; i < all.length; i++) inline.has(ids[i]) ? inline.get(ids[i]).add(all[i].inline.join()) : inline.set(ids[i], new Set([all[i].inline.join()]));
+  const counts = i => {
+    const known = [...inline.get(ids[i]) ?? []];
+    if (known.length > 1) fail(`type ${i}: ambiguous, lists with and without a fixed length have the same GC type`);
+    return known.length ? known[0].split(',').map(Number) : [];
+  };
+
   const done = types.map(() => null), busy = new Set();
-  const item = t => { // representation inside a parent
-    if (t.num !== undefined) return t.num in SIZE ? { size: SIZE[t.num], align: SIZE[t.num] } : fail('v128 is not supported');
+  const item = (t, count = 0) => { // representation inside a parent, count: of a list with a fixed length
+    if (t.num !== undefined) return t.num in SIZE ? { size: SIZE[t.num], align: SIZE[t.num], count } : fail('v128 is not supported');
     if (t.nullable) fail('nullable view reference (use (ref $t))');
     if (t.ht.idx === undefined || types[t.ht.idx].kind === 'func') fail('views may only contain numbers and other views');
-    return get(t.ht.idx);
+    if (count) { const l = get(t.ht.idx, true); return { size: count * l.stride, align: l.elemAlign, count }; }
+    return { size: get(t.ht.idx).size, align: get(t.ht.idx).align, count };
   };
-  const get = i => {
-    if (done[i]) return done[i];
+  const enter = i => { if (busy.has(i)) fail(`type ${i}: record contains itself`); busy.add(i); };
+  const fields = (i, t, position) => t.fields.map((f, k) => { if (f.mut) fail(`type ${i}: mutable field`); return item(f.type, counts(i)[k]); });
+  const up = (n, align) => Math.ceil(n / align) * align;
+  const get = (i, elements = false) => {
     const t = types[i];
-    if (t.kind === 'array') { done[i] = { size: 2 * index, align: index }; if (t.elem.mut) fail(`type ${i}: mutable array`); const e = item(t.elem.type); return Object.assign(done[i], { stride: e.size, elemAlign: e.align }); }
-    if (busy.has(i)) fail(`type ${i}: record contains itself`);
-    busy.add(i);
-    let size = 0, align = 1; const offsets = [];
-    for (const f of t.fields) {
-      if (f.mut) fail(`type ${i}: mutable field`);
-      const e = item(f.type); size = Math.ceil(size / e.align) * e.align; offsets.push(size); size += e.size; align = Math.max(align, e.align);
+    if (t.kind === 'array') {
+      done[i] ??= { size: 2 * index, align: index, id: ids[i] };
+      if (t.elem.mut) fail(`type ${i}: mutable array`);
+      if (done[i].stride !== undefined || (busy.has(i) && !elements)) return done[i]; // a list can contain itself, its pair has a known size
+      enter(i); const e = item(t.elem.type, counts(i)[0]); busy.delete(i);
+      return Object.assign(done[i], { stride: e.size, elemAlign: e.align, counts: [e.count] });
     }
-    busy.delete(i);
-    return done[i] = { size: Math.ceil(size / align) * align, align, offsets };
+    if (done[i]) return done[i];
+    if (isVariant(types, t.start)) {
+      const group = Array.from({ length: t.members }, (_, k) => t.start + k), tag = SIZE[types[t.start].fields[0].type.num];
+      enter(t.start); const items = group.map(k => fields(k, types[k])); busy.delete(t.start);
+      const payloads = items.flatMap(x => x.slice(1)), payload = up(tag, Math.max(1, ...payloads.map(x => x.align))), align = Math.max(tag, ...payloads.map(x => x.align));
+      const size = up(payload + Math.max(0, ...payloads.map(x => x.size)), align);
+      group.forEach((k, n) => done[k] = { size, align, offsets: [0, payload], counts: items[n].map(x => x.count), id: ids[k], variant: { id: ids[t.start], index: n - 1, tag } });
+      return done[i];
+    }
+    if (t.supers.length) fail(`type ${i}: a subtype which isn't the case of a variant`);
+    enter(i); const items = fields(i, t); busy.delete(i);
+    let size = 0, align = 1; const offsets = [];
+    for (const e of items) { size = up(size, e.align); offsets.push(size); size += e.size; align = Math.max(align, e.align); }
+    return done[i] = { size: up(size, align), align, offsets, counts: items.map(x => x.count), id: ids[i] };
   };
   types.forEach((t, i) => { if (t.kind !== 'func') get(i); });
   return done;
@@ -86,12 +142,14 @@ export function layouts(types, index) {
 const sections = b => { const r = new Reader(b, 8), out = []; while (r.p < b.length) { const id = r.u8(), n = r.u32(); out.push({ id, body: b.subarray(r.p, r.p + n) }); r.skip(n); } return out; };
 export function viewTypes(wasm) { const s = sections(wasm).find(s => s.id === 1); return s ? parseTypes(new Reader(s.body)) : []; }
 
-export function lower(wasm, { index = 4, aligned = true } = {}) {
+/** `schemas`: the WIT types of all blocks this module reads, see `layouts`. */
+export function lower(wasm, { index = 4, aligned = true, schemas = [] } = {}) {
   if (![1, 2, 4].includes(index)) fail('--index must be 1, 2 or 4');
   if (!WebAssembly.validate(wasm)) fail('input is not a valid module');            // the type safety the lowering relies on
-  const secs = sections(wasm), types = viewTypes(wasm), lay = layouts(types, index);
+  const secs = sections(wasm), types = viewTypes(wasm), lay = layouts(types, index, schemas);
   const isView = t => t.ht?.idx !== undefined && types[t.ht.idx].kind !== 'func';
-  const kind = t => isView(t) ? (types[t.ht.idx].kind === 'array' ? 'array' : 'record') : 'plain'; // of a value on the stack
+  // Of a value on the stack. A variant is known by its type, because a cast looks at the discriminant
+  const kind = t => !isView(t) ? 'plain' : types[t.ht.idx].kind === 'array' ? 'array' : lay[t.ht.idx].variant ? 'variant' + lay[t.ht.idx].variant.id : 'record';
   const kinds = ts => ts.map(kind);
   // The value types which represent t, each one as its bytes
   const valTypes = (t, where = '') => {
@@ -137,8 +195,9 @@ export function lower(wasm, { index = 4, aligned = true } = {}) {
   const get = i => [0x20, ...uleb(i)], set = i => [0x21, ...uleb(i)], tee = i => [0x22, ...uleb(i)];
   const GET_LEN = [0x23, ...uleb(viewLen)], SET_LEN = [0x24, ...uleb(viewLen)];
   const addConst = n => n ? [0x41, ...sleb(n), 0x6a] : [];
-  const loadItem = (t, sub, off, tmp) => { // [address] -> [value], sub: 2 = plain, 3 = signed, 4 = unsigned
-    if (kind(t) === 'record') return addConst(off);
+  const loadItem = (t, sub, off, tmp, count) => { // [address] -> [value], sub: 2 = plain, 3 = signed, 4 = unsigned
+    if (isView(t) && kind(t) !== 'array') return addConst(off);
+    if (count) return [...addConst(off), 0x41, ...sleb(count)];                       // elements in place
     if (kind(t) === 'array') { const p = tmp(0); return [...tee(p), ...addConst(off), ...get(p), ...loadIndex(off), 0x6a, ...get(p), ...loadIndex(off + index)]; } // address, length
     const op = { 0x7f: 0x28, 0x7e: 0x29, 0x7d: 0x2a, 0x7c: 0x2b, 0x78: sub === 3 ? 0x2c : 0x2d, 0x77: sub === 3 ? 0x2e : 0x2f }[t.num];
     return load(op, SIZE[t.num], off);
@@ -148,8 +207,9 @@ export function lower(wasm, { index = 4, aligned = true } = {}) {
     const scale = n === 1 ? [] : Number.isInteger(sh) ? [0x41, sh, 0x74] : [0x41, ...sleb(n), 0x6c];
     return [...set(idx), ...set(len),
       ...get(idx), ...get(len), 0x4f, 0x04, 0x40, 0x00, 0x0b,                          // idx >= length: trap
-      ...get(idx), ...scale, 0x6a, ...loadItem(types[ti].elem.type, sub, 0, tmp)];
+      ...get(idx), ...scale, 0x6a, ...loadItem(types[ti].elem.type, sub, 0, tmp, lay[ti].counts[0])];
   };
+  const isCase = v => v.index < 0 ? [0x1a, 0x41, 1] : [...load({ 1: 0x2d, 2: 0x2f, 4: 0x28 }[v.tag], v.tag, 0), 0x41, ...sleb(v.index), 0x46]; // [address] -> [condition]
 
   // Copies one expression, replacing GC instructions. Returns the new bytes. Tracks the kinds of all values
   // on the stack, because an array takes two of them. The input is valid, so this needs no error checks.
@@ -200,7 +260,7 @@ export function lower(wasm, { index = 4, aligned = true } = {}) {
       else if (op === 0x43 || op === 0x44) { r.skip(op === 0x43 ? 4 : 8); push('plain'); }
       else if (op >= 0x45 && op <= 0xc4) { pop(op === 0x45 || op === 0x50 || (op >= 0x67 && op <= 0x69) || (op >= 0x79 && op <= 0x7b) || (op >= 0x8b && op <= 0x91) || (op >= 0x99 && op <= 0x9f) || op >= 0xa7 ? 1 : 2); push('plain'); }
       else if (op === 0xd0) { const h = heapType(r); valType({ nullable: true, ht: h }); push('plain'); }
-      else if (op === 0xd1) { const k = pop(); if (k === 'array' || k === 'record') fail('ref.is_null on a view, which is never null'); push('plain'); }
+      else if (op === 0xd1) { const k = pop(); if (k && k !== 'plain') fail('ref.is_null on a view, which is never null'); push('plain'); }
       else if (op === 0xfc) {
         const s = r.u32(); if (s > 17) fail('unknown instruction 0xfc ' + s);
         for (let n = [0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 2, 1, 2, 1, 2, 1, 1, 1][s]; n--;) r.leb();
@@ -208,10 +268,18 @@ export function lower(wasm, { index = 4, aligned = true } = {}) {
       }
       else if (op === 0xfb) {
         const s = r.u32();
-        if (s >= 2 && s <= 4) { const t = r.u32(), f = r.u32(), type = types[t].fields[f].type; pop(); push(kind(type)); rep = loadItem(type, s, lay[t].offsets[f], tmp); }
+        if (s >= 2 && s <= 4) { const t = r.u32(), f = r.u32(), type = types[t].fields[f].type; pop(); push(kind(type)); rep = loadItem(type, s, lay[t].offsets[f], tmp, lay[t].counts[f]); }
         else if (s >= 11 && s <= 13) { const t = r.u32(); pop(2); push(kind(types[t].elem.type)); rep = arrayGet(t, s - 9, tmp); }
         else if (s === 15) { pop(); push('plain'); const l = tmp(0); rep = [...set(l), 0x1a, ...get(l)]; }
-        else fail(({ 0: 'struct.new', 1: 'struct.new_default', 5: 'struct.set', 6: 'array.new', 7: 'array.new_default', 8: 'array.new_fixed', 9: 'array.new_data', 10: 'array.new_elem', 14: 'array.set', 16: 'array.fill', 17: 'array.copy', 20: 'ref.test', 21: 'ref.test', 22: 'ref.cast', 23: 'ref.cast' }[s] ?? `GC instruction 0xfb ${s}`) + ' is not in the view profile');
+        else if (s >= 20 && s <= 25) {
+          const branch = s >= 24; let n = 0; if (branch) { r.u8(); n = r.u32(); heapType(r); }
+          const ht = heapType(r), v = lay[ht.idx]?.variant, k = kind({ ht }), from = stack.length > top().height ? stack.at(-1) : k, p = tmp(0);
+          if (!v || from !== k) fail(['ref.test', 'ref.cast', 'br_on_cast'][s - 20 >> 1] + ' is only in the view profile for the cases of a variant');
+          if (s <= 21) { pop(); push('plain'); rep = isCase(v); }
+          else if (s <= 23) { pop(); push(k); rep = [...tee(p), ...isCase(v), 0x45, 0x04, 0x40, 0x00, 0x0b, ...get(p)]; } // otherwise: trap
+          else { const l = label(n).label; pop(l.length); push(...l); rep = [...tee(p), ...get(p), ...isCase(v), ...(s === 25 ? [0x45] : []), 0x0d, ...uleb(n)]; }
+        }
+        else fail(({ 0: 'struct.new', 1: 'struct.new_default', 5: 'struct.set', 6: 'array.new', 7: 'array.new_default', 8: 'array.new_fixed', 9: 'array.new_data', 10: 'array.new_elem', 14: 'array.set', 16: 'array.fill', 17: 'array.copy' }[s] ?? `GC instruction 0xfb ${s}`) + ' is not in the view profile');
       }
       else if (op === 0xd3) fail('ref.eq is not in the view profile');
       else if (op === 0x00) dead();
@@ -289,9 +357,43 @@ export function verifyBlock(types, typeIndex, bytes, root = 0, index = 4, aligne
   return visit(typeIndex, root);
 }
 
+/** Like `verifyBlock`, but with the WIT type: this checks `bool`, `char`, `enum`, `flags`, discriminants and UTF-8 as well, as #773
+ *  requires it. The same rules as `Schema::check` in Rust, so the data of different lists must not overlap. */
+export function checkBlock(schema, bytes, { index = 4, aligned = true } = {}) {
+  const root = parseSchema(schema), types = gcTypes([root]), lay = layouts(types, index, [schema]);
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.length), utf8 = new TextDecoder('utf-8', { fatal: true });
+  const rd = (p, size) => size === 1 ? dv.getUint8(p) : size === 2 ? dv.getUint16(p, true) : dv.getUint32(p, true);
+  const all = (n, f) => { for (let k = 0; k < n; k++) if (!f(k)) return false; return true; };
+  const size = n => n.num !== undefined ? SIZE[n.num] : n.count ? n.count * lay[n.gc].stride : lay[n.gc].size;
+  let budget = bytes.length - size(root); if (budget < 0) return false;
+  const visit = (n, p) => {
+    switch (n.kind) {
+      case 'number': return true;
+      case 'bool': return rd(p, 1) <= 1;
+      case 'char': { const c = rd(p, 4); return c < 0xd800 || (c > 0xdfff && c < 0x110000); }
+      case 'enum': case 'flags': return rd(p, SIZE[n.num]) <= n.max;                 // the last case, or all flags
+      case 'record': return all(n.fields.length, k => visit(n.fields[k], p + lay[n.gc].offsets[k]));
+      case 'variant': { const k = rd(p, lay[n.gc].variant.tag); return k < n.cases.length && (!n.cases[k] || visit(n.cases[k], p + lay[n.gc].offsets[1])); }
+      case 'array': return all(n.count, k => visit(n.element, p + k * lay[n.gc].stride));
+    }
+    const delta = rd(p, index), count = rd(p + index, index), start = p + delta, used = count * lay[n.gc].stride; // list or string
+    if (!count) return true;                                                          // the position has no meaning
+    if (delta < 2 * index || start + used > bytes.length || used > budget || (aligned && start % lay[n.gc].elemAlign)) return false;
+    budget -= used;
+    if (n.kind === 'list') return n.element.kind === 'number' || all(count, k => visit(n.element, start + k * lay[n.gc].stride));
+    try { utf8.decode(bytes.subarray(start, start + used)); return true; } catch { return false; }
+  };
+  return visit(root, 0);
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const a = process.argv.slice(2), at = a.indexOf('--index'), index = at < 0 ? 4 : +a.splice(at, 2)[1], aligned = !a.includes('--unaligned');
-  const [src, dst] = a.filter(x => !x.startsWith('--'));
-  if (!dst) { console.error('usage: gcview.mjs in.wasm out.wasm [--index 1|2|4] [--unaligned]'); process.exit(2); }
-  try { const o = lower(readFileSync(src), { index, aligned }); writeFileSync(dst, o); console.log(`${dst}: ${o.length} bytes`); } catch (e) { console.error(e.message); process.exit(1); }
+  const a = process.argv.slice(2), files = [], options = { schemas: [] };
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] === '--index') options.index = +a[++i]; else if (a[i] === '--unaligned') options.aligned = false;
+    else if (a[i] === '--schema') options.schemas.push(Uint8Array.from(a[++i]?.match(/../g) ?? [], b => parseInt(b, 16)));
+    else files.push(a[i]);
+  }
+  const [src, dst] = files;
+  if (!dst) { console.error('usage: gcview.mjs in.wasm out.wasm [--index 1|2|4] [--unaligned] [--schema <hex>]..'); process.exit(2); }
+  try { const o = lower(readFileSync(src), options); writeFileSync(dst, o); console.log(`${dst}: ${o.length} bytes`); } catch (e) { console.error(e.message); process.exit(1); }
 }
