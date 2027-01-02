@@ -119,7 +119,7 @@ resource camera {
 - **Meaning:** the caller can read the value, and drops it before the resource. With shared memory this is a lease, without any buffer of the
   caller. Otherwise it is a copy, so each side can still choose.
 - **Languages:** in Rust the result has the lifetime of `&self`, in C and C++ this is a documented rule. Without support for it the
-  generators return a copy.
+  generators return a copy. With the GC ABI it would be the same as the result `T`, which is immutable and kept alive by the collector.
 - **Publish and subscribe in plain WIT:** `stream<message>`, with a resource `message` lending its contents. Several messages can refer to the same
   data, and dropping the last one returns the buffer to the publisher.
 - **Limits:** only for methods, and for values without handles. [#615](https://github.com/WebAssembly/component-model/issues/615) discusses
@@ -135,6 +135,11 @@ Results and borrowed results are different in WIT, so nobody has to check whethe
 | shared | shared | passes the handle |
 | shared | linear memory | copies from the block into `realloc`ed memory |
 | linear memory | shared | copies into a block |
+| shared | GC ([#773](https://github.com/WebAssembly/component-model/pull/773)) | creates GC objects from the block. A result goes to the block of the caller, or to a larger one |
+| GC | shared | copies into a block. It supplies the buffer for a result, creates GC objects from it, and drops or reuses the block |
+
+With GC an overflow isn't visible to the component: for a caller the host repeats the call, and a callee has already returned when the size is
+known, so the host returns a larger block.
 
 ### Validation
 
@@ -195,9 +200,11 @@ several hops or readers, with borrowed values, or with permanent mappings. That 
   handed over, a block is one. A lease adds that the writer gets its storage back, and that several readers share it.
 - **Borrows in results ([#615](https://github.com/WebAssembly/component-model/issues/615)):** there it is about handles. A borrowed value needs the same
   rule for its end, which is after the call.
-- **GC ABI ([#773](https://github.com/WebAssembly/component-model/pull/773)):** a mapping can't become a GC object, so a GC language uses
-  `read`. For read-only access an experiment compiles GC instructions into loads from a block
-  ([gcview](https://github.com/cpetig/wasm-shm-test/tree/main/gcview), tested on a Cortex-M4 as well).
+- **GC ABI ([#773](https://github.com/WebAssembly/component-model/pull/773)):** both share data by not changing it, check it once, and exclude
+  values with handles. A mapping can't become a GC object, so the host would create these from a lease, and drop it immediately, as
+  the collector has no fixed time for this ([#752](https://github.com/WebAssembly/component-model/issues/752)). Guests which only read don't
+  need this copy: an experiment compiles GC instructions into loads from a block, for the canonical types of #773
+  ([gcview](https://github.com/cpetig/wasm-shm-test/tree/main/gcview), its basic types are tested on a Cortex-M4 as well).
 
 ## Open points
 
@@ -218,7 +225,8 @@ several hops or readers, with borrowed values, or with permanent mappings. That 
   [wit-bindgen fork](https://github.com/cpetig/wit-bindgen/tree/shared-memory) for Rust, C++ and C generates the signatures above, as handles of a
   host resource and not as a canonical option. `borrow<T>` needs a
   [fork of wit-parser](https://github.com/cpetig/wasm-tools/tree/symmetric), there is no binary encoding.
-- **Missing:** the canonical option itself, copying between different options, languages with a garbage collector.
+- **Missing:** the canonical option itself, and copying between different options. This includes languages with a garbage collector: apart from the
+  experiment above this is only a [design](https://github.com/cpetig/wasm-shm-test/blob/main/DESIGN.md#languages-with-a-garbage-collector).
 
 ## Questions
 

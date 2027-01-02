@@ -136,7 +136,7 @@ Supporting pieces:
 | [`pub-sub/wasi-clocks/`](pub-sub/wasi-clocks) | Rust bindings for importing `wasi:clocks` 0.3 |
 | `wit-bindgen/` | submodule: fork of wit-bindgen (WASI 0.3 support, plus the native build option) |
 | `flat-types-rust/` | submodule: the flat data types used by example 3 |
-| [`gcview/`](gcview) | experiment: reading blocks with Wasm GC instructions, lowered to plain loads (needs only Node) |
+| [`gcview/`](gcview) | experiment: reading blocks with Wasm GC instructions and the types of the proposed GC ABI, lowered to plain loads (needs only Node) |
 
 ## Generating code: the `shared_memory` option
 
@@ -352,7 +352,7 @@ component model that address the same copying cost:
 | [Flat data representation (#398)](https://github.com/WebAssembly/component-model/issues/398) | relative-pointer, position-independent encodings of lists and strings | makes structured data meaningful at any mapping address; example 3 is the prototype |
 | [Memory mapping in the CM (#568)](https://github.com/WebAssembly/component-model/issues/568) | expose core wasm `memory.map` as a mappable WIT type | the discussion links this repo's [DESIGN.md](DESIGN.md); `attach`/`detach` would become built-ins on top of it |
 | [memory-control](https://github.com/WebAssembly/memory-control) | core wasm proposal for mapping and protecting regions of linear memory | what a non-hack runtime implementation would use instead of `mmap` behind the engine's back |
-| [Wasm GC ABI (#525)](https://github.com/WebAssembly/component-model/issues/525) | an ABI option that passes values as GC objects instead of through linear memory | a sibling option: it changes where values land, not whether they are copied; one WIT buffer type should work under both |
+| [Wasm GC ABI (#525)](https://github.com/WebAssembly/component-model/issues/525) | an ABI option that passes values as GC objects instead of through linear memory | a sibling option: both share immutable data, and use the same WIT. [DESIGN.md](DESIGN.md#languages-with-a-garbage-collector) describes how they fit together |
 | [Symmetric ABI (#386)](https://github.com/WebAssembly/component-model/issues/386) | a calling convention to link components natively | the optional native build of this repository (see below) |
 
 According to the component model

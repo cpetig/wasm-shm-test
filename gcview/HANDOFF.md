@@ -2,7 +2,8 @@
 
 Status: 30 December 2026. Written by Claude at the end of a design chat with Christof Petig.
 The statements first marked (unverified) were checked on the same day against the sources: synth
-`main` `5b0b5313` (0.92.2), component-model PR #773 at `e2eac9d` and PR #640 at `1fb578e`.
+`main` `5b0b5313` (0.92.2), component-model PR #773 at `e2eac9d` and PR #640 at `1fb578e`. Updated on 2 January 2027: variants, lists
+with a fixed length, and the check by WIT type.
 
 ## Goal
 
@@ -90,12 +91,13 @@ pass adds one check of the index per element, which `sum_samples` has already do
 (2 %) and 102 instead of 98 for `time`. Relying on alignment synth could use `LDRD` for an `i64` and `VLDR` for an `f32`, which saves
 about one cycle each. Removing the second check of the index and keeping locals in registers would save much more.
 
-**Known defect:** the pass treats every `(array T)` as a pair. Bounded and fixed-length lists have
-the same GC type but another layout, so they would be read incorrectly.
+**Since 2 January 2027** the pass supports variants and lists with a fixed length, and `checkBlock` checks the WIT type. Tested with V8's real GC:
+6 blocks written by `flat-types-rust` (among them `reading` and `table` of `examples/typed`), and 3200 random values of 400 random types. 1800 damaged blocks get
+the same verdict as in Rust. synth 0.92.2 compiles `ref.test`, `ref.cast`, `br_on_cast_fail` and `br_table` on a variant for the Cortex-M4F. This
+code was **not run**, neither in QEMU nor on the board.
 
-**Gap in the verifier:** `verifyBlock` only checks positions, lengths and alignment. PR #773 also traps on
-a `bool` other than 0 or 1, stray `flags` bits, an invalid `char`, `string` or discriminant. The GC
-type can't tell a `bool` from a `u8`, so these checks need the WIT type as well.
+Lists with a fixed length have the same GC type as other lists. The layout is known for each field and element by the schema, and the pass rejects
+types which would need both. Bounded lists are still missing, they aren't part of the schema.
 
 ## Result with synth
 
@@ -126,22 +128,19 @@ With `none` there is no protection at all, so only verified blocks and trusted r
    returns the address, and the length in the exported global `view_len`, which the caller reads
    right after the call. A host function returning an array has to set it. An array among several results
    uses multi-value, which V8 runs and synth refuses.
-3. Add the other list layouts. This needs the WIT type of each field, because the GC type alone doesn't tell
-   the three layouts apart:
-   - `list<T, N>`: N inline elements, constant length.
+3. Done for `list<T, N>`: N inline elements, constant length. The WIT type comes from the schema. Still missing:
    - `list<T, ..N>`: length in the smallest unsigned integer that holds N, padding to the element
      alignment, N inline slots. Alignment is the larger of the two. PR #640 agrees, except for the width of the
      length: `varint_type` uses `ceil(log2(N)/8)`, which gives 1 byte for N = 256 and 2 bytes for
      N = 65536, too small for a full list. This looks like a bug in the PR (the formula is
      right for discriminants, which only go up to N - 1). Settle it there before implementing these N.
-4. `flat-types-rust`: done on the branch `shared-memory` (`930d61a`), not on `main`: alignment
-   padding, u16 and u32 indexes, `#[repr(C)]` headers. It pads by the memory address, so the block has to be
-   aligned while writing. Still open: zeroing the padding.
+4. Done in `flat-types-rust` on `main`: alignment padding, u16 and u32 indexes, `#[repr(C)]` headers. It pads by the memory
+   address, so the block has to be aligned while writing. The host sets the padding to zero in `detach-checked`.
 5. Lower the GC instructions directly in synth, using the pass as the reference in a differential
    test. A reference can be an ordinary i32 value: no stack maps, no barriers.
 6. Measured on the board (see above), but not yet against the `p3` path, which pays for lists and records today.
 
-Later: variants, options, writing (`struct.new`, `array.new*`), porting the pass to Rust
+Later: writing (`struct.new`, `array.new*`), porting the pass to Rust
 (`wasmparser`, `wasm-encoder`).
 
 ## Traps
@@ -161,15 +160,13 @@ Later: variants, options, writing (`struct.new`, `array.new*`), porting the pass
   lowers a GC instruction.
 - **Copy-on-write for lazy values:** with `MAP_PRIVATE`, pages the receiver hasn't written may still
   show later writes by the producer. The block must stay unwritten while mapped.
-- **Partitions:** a parent can still write to a range it handed out. Read-only guarantees need that
-  rule settled in `wasm-shm-test`.
+- **Partitions:** solved. A parent can't be used while it has partitions, and nobody can write while there is a lease.
 
 ## Suggested changes to [`../DESIGN.md`](../DESIGN.md)
 
-- The outlook says the GC option doesn't change whether values are copied between components. PR #773
-  now requires reusing immutable GC objects if both sides use the GC ABI, the string encoding
-  matches (only relevant if the type contains strings) and the type contains no handles, streams, futures or
-  error contexts. An outer object which can't be reused may still contain reused inner ones.
+- Done: the section [Languages with a garbage collector](../DESIGN.md#languages-with-a-garbage-collector). Between components with the GC ABI
+  immutable objects are reused if the string encoding matches (only relevant if the type contains strings) and the type contains no handles,
+  streams, futures or error contexts. An outer object which can't be reused may still contain reused inner ones.
 - Done: a section about mixed criticality. Instead of a one-way `freeze` the host protects leases, which needs
   no new function (`--lease=protect` in the runtime).
 - Mention page faults, TLB flushes and a break-even size next to "0 copies" in the cost table.

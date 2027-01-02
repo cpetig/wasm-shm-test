@@ -416,8 +416,8 @@ flowchart TD
 **Lazy access.** The callee gets a handle and decides when and how to access the
 data: `attach` maps it, `read` copies it into linear memory. Forwarding it
 needs neither. `layout` tells what the
-host expects to be faster (see [Strict or permanent mappings](#strict-or-permanent-mappings)). GC languages can only use a copy,
-because a mapping can't become a GC object.
+host expects to be faster (see [Strict or permanent mappings](#strict-or-permanent-mappings)). A mapping can't become a GC
+object, see [Languages with a garbage collector](#languages-with-a-garbage-collector).
 
 **Alignment.** A block starts at a multiple of 8 bytes, which is sufficient for
 all canonical ABI types. Only a partition can have a smaller alignment, given
@@ -839,15 +839,60 @@ What this means for memory blocks:
   point worth raising in the ABI v2 discussion. Another one is returning a lazy
   value of a resource, `borrow<T>` tells how long it has to stay available.
 - **The GC option is a sibling, not a replacement.** It changes where values
-  land (GC objects instead of linear memory), not whether they are copied
-  between components. GC arrays are accessed through `array.get`/`array.set`,
+  land: in GC objects instead of linear memory. Between two components with this option immutable objects are
+  passed on without a copy, but GC arrays are accessed through `array.get`/`array.set`,
   so they can't replace mappings into linear memory for C, C++ and Rust code,
-  DMA, or targets without a GC. The useful alignment is at the WIT level: one
-  buffer type, like the mappable type in
-  [#568](https://github.com/WebAssembly/component-model/issues/568), should
-  lower sensibly under the linear memory, GC and shared memory options alike.
-  GC languages would use memory blocks as resources, wrapped with
-  finalizers; weak handles help there too.
+  DMA, or targets without a GC. The next section describes how both fit together.
+
+## Languages with a garbage collector
+
+Compared with the `gc` option of the canonical ABI, [#773](https://github.com/WebAssembly/component-model/pull/773) at `e2eac9d`. It
+is still a draft, and wasm-tools has removed its support for an older version in December 2026. So this is a design, apart from
+[gcview](gcview/README.md).
+
+**The WIT stays the same.** Both options implement the same value semantics, and share by not changing anything:
+
+| | `gc` option | shared memory |
+| - | - | - |
+| shared data | immutable objects | a lease |
+| kept alive by | the collector | the last handle of the lease |
+| result `T` | nobody can change it, so the callee can keep it as well | belongs to the caller, which can change it |
+| result `borrow<T>` | the same as `T` | a lease, limited by the resource |
+| validation | once, when it is lifted. Passing the object on needs no further check | once, the host remembers it for the lease |
+| not shared | types with handles, streams, futures or error contexts | the same types are excluded from `borrow<T>` |
+
+An interface designed with just GC languages in mind would use `T` everywhere, because it costs nothing there. `borrow<T>` tells the
+others that no copy is needed.
+
+**Different options on both sides** need an adapter, which is a part of the host:
+
+| caller | callee | arguments | result `T` | result `borrow<T>` |
+| - | - | - | - | - |
+| GC | shared memory | written to a block, lent for the call | the adapter supplies the empty block and repeats the call after an overflow. It creates GC objects and keeps the block for the next call | GC objects, then the lease is dropped |
+| shared memory | GC | GC objects | written to the block of the caller, or to a larger one of the adapter | written to a block of the adapter, and leased |
+
+- **A GC callee never reports an overflow.** An overflow means that the call didn't happen, but the size is only known after
+  the callee has returned. This is why it is important that a callee can return any block.
+- **The adapter drops a lease as soon as the objects exist.** The collector has no fixed time to do so. A lease owned by a GC object would lock
+  the buffer of the writer until a finalizer runs, and [#752](https://github.com/WebAssembly/component-model/issues/752) shows that
+  finalizers aren't settled. A component which wants to forward a lease has its handle as a resource, and drops it explicitly.
+- **One copy, not two.** `read` and `attach` need a linear memory, so a guest would have to copy from there into its objects. The host knows
+  the type, and can create them from the block directly. This isn't implemented.
+- **Strings** are UTF-8 in a block. Languages with UTF-16 need a conversion, as with linear memory.
+
+**Views avoid the copy** for guests which only read. [gcview](gcview/README.md) compiles the GC instructions of a module into loads from the block.
+The guest uses exactly the types of the `gc` option, so it doesn't know the difference.
+
+- **The lifetime follows from the types.** The pass rejects views in globals, tables or other objects. They only live in
+  parameters, locals and results. So the adapter holds the lease until the call has returned, and the use of a returned view is over.
+  The guest never calls `detach`.
+- **Protection doesn't need an MMU,** if the host itself runs the pass: a guest can't construct a reference, each access to an element is checked,
+  and the block was verified as this type and can't change. So permanent mappings would be sufficient. This is a conclusion from the
+  rules, it isn't tested with hostile modules.
+- **It isn't for usual GC languages.** A module with mutable objects of its own is rejected, as the compiled code couldn't tell
+  both kinds of references apart. These need support by the engine (arrays with external contents), or the copy.
+- **Lists with a fixed length** have the same GC type as others. So the pass needs the WIT type of the blocks, which is the
+  `schema` of `detach-checked`. It rejects a module if the same GC type would need two layouts.
 
 ## Open questions
 
