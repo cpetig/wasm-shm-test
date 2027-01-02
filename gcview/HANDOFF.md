@@ -183,6 +183,9 @@ Later: writing (`struct.new`, `array.new*`), porting the pass to Rust
   only with `LDR`, `LDRH` and `LDRB` (an `i64` or `f64` as two words, an `f32` through a core register) and uses `VLDR`
   only for its stack. The core must allow unaligned access (`CCR.UNALIGN_TRP` = 0, the reset value). A
   future optimization in synth could break this, so keep `synth-test.mjs` or an upstream test for it.
+- **Types are gone after the pass:** a view is an `i32`, so each check of a type at run time or while linking accepts integers too. The pass rejects indirect
+  calls of functions with views (found by `hostile-test.mjs`, 2 January 2027), and the host has to compare imports and exports before the pass. Lowering GC
+  instructions in synth itself needs the same: compare the original types in `call_indirect`.
 - **Relocations:** the pass changes code offsets and rejects `--emit-relocs` modules, which meld
   needs. Start with a single module, or teach the pass to update relocations.
 - **synth and GC:** still nothing in 0.92.2. Its census (`docs/status/SPEC_FAMILY_CENSUS.md`) lists 0 of

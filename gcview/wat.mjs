@@ -1,6 +1,6 @@
 // Test helper: assembles the small WAT subset used here (unfolded instructions).
 const enc = new TextEncoder();
-export const uleb = n => { const o = []; do { let b = n % 128; n = Math.floor(n / 128); if (n) b |= 128; o.push(b); } while (n); return o; };
+export const uleb = n => { if (!(n >= 0 && n < 2 ** 53)) throw Error('number ' + n); const o = []; do { let b = n % 128; n = Math.floor(n / 128); if (n) b |= 128; o.push(b); } while (n); return o; };
 export const sleb = v => { v = BigInt(v); const o = []; for (;;) { const b = Number(v & 127n); v >>= 7n; if ((v === 0n && !(b & 64)) || (v === -1n && b & 64)) { o.push(b); return o; } o.push(b | 128); } };
 const vec = a => [...uleb(a.length), ...a.flat()];
 const str = s => { const b = [...enc.encode(s)]; return [...uleb(b.length), ...b]; };
@@ -23,7 +23,7 @@ export function assemble(src) {
   const group = f => f[0] === 'rec' ? f.slice(1) : f[0] === 'type' ? [f] : [];
   for (const f of forms) for (const t of group(f)) names.type[t[1]] = typeCount++;
   const comp = d => d[0] === 'sub' ? [d.includes('final') ? 0x4f : 0x50, ...vec(d.slice(1, -1).filter(x => x !== 'final').map(x => uleb(idx('type', x)))), ...comp(d.at(-1))]
-    : d[0] === 'array' ? [0x5e, ...fld(d[1])] : [0x5f, ...vec(d.slice(1).map(x => fld(x[1])))];
+    : d[0] === 'func' ? [0x60, ...['param', 'result'].flatMap(k => vec(d.slice(1).filter(x => x[0] === k).flatMap(x => x.slice(1)).map(ty)))] : d[0] === 'array' ? [0x5e, ...fld(d[1])] : [0x5f, ...vec(d.slice(1).map(x => fld(x[1])))];
   for (const f of forms) if (group(f).length) types.push([...(f[0] === 'rec' ? [0x4e, ...uleb(f.length - 1)] : []), ...group(f).flatMap(t => comp(t[2]))]);
   for (const f of forms) if (f[0] === 'memory') mems.push([0, ...uleb(+f[1])]);
   let g = 0; for (const f of forms) if (f[0] === 'global') names.global[f[1]] = g++;
@@ -50,6 +50,11 @@ export function assemble(src) {
       else if (op === 'end') { labels.pop(); o.push(0xb); }
       else if (op === 'br' || op === 'br_if') o.push(op === 'br' ? 0xc : 0xd, ...uleb(lbl(nx())));
       else if (op === 'br_table') { const l = []; while (/^(\d|\$)/.test(toks[p])) l.push(uleb(lbl(nx()))); o.push(0xe, ...uleb(l.length - 1), ...l.flat()); }
+      else if (op === 'call_indirect' || op === 'return_call_indirect') o.push(op === 'call_indirect' ? 0x11 : 0x13, ...uleb(idx('type', nx()[1])), 0);
+      else if (op === 'call_ref' || op === 'return_call_ref') o.push(op === 'call_ref' ? 0x14 : 0x15, ...uleb(idx('type', nx())));
+      else if (op === 'return_call' || op === 'ref.func') o.push(op === 'ref.func' ? 0xd2 : 0x12, ...uleb(idx('func', nx())));
+      else if (op === 'table.set' || op === 'table.get') o.push(op === 'table.set' ? 0x26 : 0x25, 0);
+      else if (op === 'i32.load' || op === 'i32.store') o.push(op === 'i32.load' ? 0x28 : 0x36, 0, 0);
       else if (op === 'call') o.push(0x10, ...uleb(idx('func', nx())));
       else if (op === 'select' && Array.isArray(toks[p])) o.push(0x1c, 1, ...ty(nx()[1]));
       else if (/^local\./.test(op)) o.push({ 'local.get': 0x20, 'local.set': 0x21, 'local.tee': 0x22 }[op], ...uleb(loc(nx())));
@@ -65,6 +70,8 @@ export function assemble(src) {
     return [...o, 0xb];
   };
   for (const f of forms) if (f[0] === 'global') globals.push([...fld(f[2]), ...code(f.slice(3).flat(), {})]);
+  const tables = forms.filter(f => f[0] === 'table').map(f => f[3] ? [0x40, 0, ...ty(f[2]), 0, ...uleb(+f[1]), ...code(f[3], {})] : [...ty(f[2]), 0, ...uleb(+f[1])]);
+  const elems = forms.filter(f => f[0] === 'elem').map(f => f[1] === 'declare' ? [3, 0, ...vec(f.slice(2).map(x => uleb(idx('func', x))))] : [0, ...code(f[1], {}), ...vec(f.slice(2).map(x => uleb(idx('func', x))))]);
   const bodies = funcs.map(F => { const b = [...vec(F.decl.map(t => [1, ...t])), ...code(F.body, F.locals)]; return [...uleb(b.length), ...b]; });
-  return new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, ...sec(1, types), ...sec(3, funcs.map(F => uleb(F.type))), ...sec(5, mems), ...sec(6, globals), ...sec(7, exps), ...sec(10, bodies)]);
+  return new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, ...sec(1, types), ...sec(3, funcs.map(F => uleb(F.type))), ...sec(4, tables), ...sec(5, mems), ...sec(6, globals), ...sec(7, exps), ...sec(9, elems), ...sec(10, bodies)]);
 }

@@ -887,8 +887,9 @@ The guest uses exactly the types of the `gc` option, so it doesn't know the diff
   parameters, locals and results. So the adapter holds the lease until the call has returned, and the use of a returned view is over.
   The guest never calls `detach`.
 - **Protection doesn't need an MMU,** if the host itself runs the pass: a guest can't construct a reference, each access to an element is checked,
-  and the block was verified as this type and can't change. So permanent mappings would be sufficient. This is a conclusion from the
-  rules, it isn't tested with hostile modules.
+  and the block was verified as this type and can't change. So permanent mappings would be sufficient. This is
+  [tested with hostile modules](gcview/README.md#trust). These tests found a way around it: `call_indirect` accepted an integer as a reference, as both are an `i32`
+  after the pass. Functions with views can only be called directly now. The host still has to compare the types of imports and exports before the pass.
 - **It isn't for usual GC languages.** A module with mutable objects of its own is rejected, as the compiled code couldn't tell
   both kinds of references apart. These need support by the engine (arrays with external contents), or the copy.
 

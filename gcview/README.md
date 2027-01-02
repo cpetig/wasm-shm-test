@@ -49,6 +49,8 @@ same type of a record or list it is rejected as ambiguous. A function returning 
 Views are immutable, non-null and live only in locals, parameters, results and block types.
 Rejected with an error: nullable views, views in globals or tables, abstract references (`anyref`),
 supertypes and casts except for variants, allocation and `*.set`, `ref.eq`, exceptions, SIMD.
+Functions with views in their signature can only be called directly, so no `ref.func`, `call_ref` or `call_indirect` for them, and they can't be in a table: `call_indirect` compares
+the types at run time, where a view is just an `i32`. For the same reason a module using `call_indirect` can't have function types in a `rec` group or with subtypes.
 This includes every module with mutable objects of its own, so usual compilers for GC languages need a copy instead.
 Modules with relocations (`--emit-relocs`) are rejected too, because the code offsets change.
 
@@ -62,9 +64,15 @@ once with `checkBlock()` and keep them read-only afterwards, this is what a leas
 `detach-checked` of the host. `verifyBlock()` only knows the GC types, so it can't check `bool`, `char`, UTF-8 and discriminants. Whoever calls an export passes plain
 i32 values as the reference, so calls from another component need the same care.
 
+**Linking:** the types of imports and exports don't show views any more, `(ref $r)` and `i32` have become the same. Whoever connects modules, also those inside of one component,
+has to compare their types *before* the pass. Otherwise a second module could pass any number as a reference.
+
+The module itself can be hostile. `hostile-test.mjs` contains known attacks, and changes a valid guest at random: each result has to be rejected, or to behave as with real GC
+objects (V8), whatever is around the block and wherever it is. This tests the pass, not the compiler behind it. `node hostile-test.mjs 60` tries this for a minute, `SEED=n` uses other changes.
+
 ## Files
 
-`gcview.mjs` pass and verifier, `schema.mjs` GC types of a WIT type, `consumer.wat` example, `test.mjs` and `schema-test.mjs` tests, `blocks.txt`
+`gcview.mjs` pass and verifier, `schema.mjs` GC types of a WIT type, `consumer.wat` example, `test.mjs`, `schema-test.mjs` and `hostile-test.mjs` tests, `blocks.txt`
 blocks and verdicts of `flat-types-rust` for them (written by `writer/`: `cargo run > ../blocks.txt`), `synth-test.mjs` this example,
 `variants.wat` and guests for random types, compiled by synth and run in QEMU or on an STM32F429 (`board/`, with `BOARD=1`, this overwrites its firmware),
 `values.mjs` and `wat.mjs` random values and a tiny assembler, used only by the tests.

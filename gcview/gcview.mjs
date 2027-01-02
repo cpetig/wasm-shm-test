@@ -16,6 +16,8 @@
 //
 // Accepted: read-only, non-null views held in locals, parameters, results and blocks.
 // Rejected: everything that could let a view escape or that needs a header (see README.md).
+// The module can be hostile. What the input has proven by its types still holds afterwards, but a check at run time can't tell
+// a view from an integer any more. So nothing with views may depend on one: functions with views are only called directly.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { gcTypes, parseSchema } from './schema.mjs';
@@ -100,12 +102,12 @@ export function layouts(types, index, schemas = []) {
     return known.length ? known[0].split(',').map(Number) : [];
   };
 
-  const done = types.map(() => null), busy = new Set();
+  const done = types.map(() => null), busy = new Set(), limit = l => l.size > 0x7fffffff || l.stride > 0x7fffffff ? fail('type is larger than any block') : l;
   const item = (t, count = 0) => { // representation inside a parent, count: of a list with a fixed length
     if (t.num !== undefined) return t.num in SIZE ? { size: SIZE[t.num], align: SIZE[t.num], count } : fail('v128 is not supported');
     if (t.nullable) fail('nullable view reference (use (ref $t))');
     if (t.ht.idx === undefined || types[t.ht.idx].kind === 'func') fail('views may only contain numbers and other views');
-    if (count) { const l = get(t.ht.idx, true); return { size: count * l.stride, align: l.elemAlign, count }; }
+    if (count) { const l = get(t.ht.idx, true); return { size: limit({ size: count * l.stride }).size, align: l.elemAlign, count }; }
     return { size: get(t.ht.idx).size, align: get(t.ht.idx).align, count };
   };
   const enter = i => { if (busy.has(i)) fail(`type ${i}: record contains itself`); busy.add(i); };
@@ -118,7 +120,7 @@ export function layouts(types, index, schemas = []) {
       if (t.elem.mut) fail(`type ${i}: mutable array`);
       if (done[i].stride !== undefined || (busy.has(i) && !elements)) return done[i]; // a list can contain itself, its pair has a known size
       enter(i); const e = item(t.elem.type, counts(i)[0]); busy.delete(i);
-      return Object.assign(done[i], { stride: e.size, elemAlign: e.align, counts: [e.count] });
+      return limit(Object.assign(done[i], { stride: e.size, elemAlign: e.align, counts: [e.count] }));
     }
     if (done[i]) return done[i];
     if (isVariant(types, t.start)) {
@@ -126,14 +128,14 @@ export function layouts(types, index, schemas = []) {
       enter(t.start); const items = group.map(k => fields(k, types[k])); busy.delete(t.start);
       const payloads = items.flatMap(x => x.slice(1)), payload = up(tag, Math.max(1, ...payloads.map(x => x.align))), align = Math.max(tag, ...payloads.map(x => x.align));
       const size = up(payload + Math.max(0, ...payloads.map(x => x.size)), align);
-      group.forEach((k, n) => done[k] = { size, align, offsets: [0, payload], counts: items[n].map(x => x.count), id: ids[k], variant: { id: ids[t.start], index: n - 1, tag } });
+      limit({ size }); group.forEach((k, n) => done[k] = { size, align, offsets: [0, payload], counts: items[n].map(x => x.count), id: ids[k], variant: { id: ids[t.start], index: n - 1, tag } });
       return done[i];
     }
     if (t.supers.length) fail(`type ${i}: a subtype which isn't the case of a variant`);
     enter(i); const items = fields(i, t); busy.delete(i);
     let size = 0, align = 1; const offsets = [];
     for (const e of items) { size = up(size, e.align); offsets.push(size); size += e.size; align = Math.max(align, e.align); }
-    return done[i] = { size: up(size, align), align, offsets, counts: items.map(x => x.count), id: ids[i] };
+    return done[i] = limit({ size: up(size, align), align, offsets, counts: items.map(x => x.count), id: ids[i] });
   };
   types.forEach((t, i) => { if (t.kind !== 'func') get(i); });
   return done;
@@ -180,6 +182,15 @@ export function lower(wasm, { index = 4, aligned = true, schemas = [] } = {}) {
   }
   const blocks = memories, viewLen = globals; // indices of the added memory and global
   const needsGlobal = types.some(t => t.kind === 'func' && viaGlobal(t));
+
+  // The signature is checked at run time, where a view is an i32 (or two). Otherwise an integer could become a view.
+  const hasView = t => [...t.params, ...t.results].some(x => kind(x) !== 'plain'), DIRECT = 'functions with views in their signature can only be called directly';
+  const indirect = (t, dynamic) => {
+    if (hasView(t)) fail(DIRECT);
+    if (dynamic && types.some(x => x.kind === 'func' && (!x.final || x.supers.length || x.members > 1))) fail('call_indirect with function types in a rec group or with subtypes'); // these would become equal
+    return t;
+  };
+  const funcRef = f => { if (hasView(types[funcType[f]])) fail(DIRECT); };
 
   const addedTypes = []; // function types for blocks whose type contains an array
   const blockType = (params, results) => {
@@ -239,10 +250,10 @@ export function lower(wasm, { index = 4, aligned = true, schemas = [] } = {}) {
       else if (op === 0x0e) { for (let n = r.u32() + 1; n--;) if (leaves(r.u32())) fail('br_table out of a function returning an array'); dead(); }
       else if (op === 0x0f) { if (lenResult) rep = [...SET_LEN, op]; dead(); }
       else if (op === 0x10) { if (call(types[funcType[r.u32()]])) after = GET_LEN; }
-      else if (op === 0x11) { const t = types[r.u32()]; r.leb(); pop(); if (call(t)) after = GET_LEN; }
-      else if (op === 0x14) { pop(); if (call(types[r.u32()])) after = GET_LEN; }
-      else if (op === 0x12 || op === 0x15) { r.leb(); dead(); }                       // tail calls: the callee has set the length
-      else if (op === 0x13) { r.leb(); r.leb(); dead(); }
+      else if (op === 0x11) { const t = indirect(types[r.u32()], true); r.leb(); pop(); call(t); }
+      else if (op === 0x14) { pop(); call(indirect(types[r.u32()])); }
+      else if (op === 0x12) { r.leb(); dead(); }                                      // tail calls: the callee has set the length
+      else if (op === 0x13 || op === 0x15) { indirect(types[r.u32()], op === 0x13); if (op === 0x13) r.leb(); dead(); }
       else if (op === 0x1a) { if (pop() === 'array') rep = [op, op]; }
       else if (op === 0x1b) { pop(2); push(pop()); }
       else if (op === 0x1c) {
@@ -255,7 +266,8 @@ export function lower(wasm, { index = 4, aligned = true, schemas = [] } = {}) {
       }
       else if (op === 0x24 || op === 0x26) { r.leb(); pop(op === 0x24 ? 1 : 2); }
       else if (op === 0x25 || op === 0x40) { r.leb(); pop(); push('plain'); }
-      else if (op === 0x23 || op === 0x3f || op === 0x41 || op === 0x42 || op === 0xd2) { r.leb(); push('plain'); }
+      else if (op === 0x23 || op === 0x3f || op === 0x41 || op === 0x42) { r.leb(); push('plain'); }
+      else if (op === 0xd2) { funcRef(r.u32()); push('plain'); }
       else if (op >= 0x28 && op <= 0x3e) { if (r.u32() & 0x40) r.leb(); r.leb(); if (op <= 0x35) { pop(); push('plain'); } else pop(2); }
       else if (op === 0x43 || op === 0x44) { r.skip(op === 0x43 ? 4 : 8); push('plain'); }
       else if (op >= 0x45 && op <= 0xc4) { pop(op === 0x45 || op === 0x50 || (op >= 0x67 && op <= 0x69) || (op >= 0x79 && op <= 0x7b) || (op >= 0x8b && op <= 0x91) || (op >= 0x99 && op <= 0x9f) || op >= 0xa7 ? 1 : 2); push('plain'); }
@@ -302,6 +314,17 @@ export function lower(wasm, { index = 4, aligned = true, schemas = [] } = {}) {
     const body = [...uleb(decl.length), ...decl.flatMap(([n, t]) => [...uleb(n), ...t]), ...code];
     return [...uleb(body.length), ...body];
   };
+  // Nothing in here has to change, but it must not contain a view, or refer to a function with one
+  for (const s of secs) {
+    const r = new Reader(s.body), times = f => { for (let n = r.u32(); n--;) f(); }, element = () => valType(storageType(r), 'table');
+    if (s.id === 4) times(() => { const init = r.b[r.p] === 0x40; if (init) r.skip(2); tableType(r); if (init) expr(r); });
+    if (s.id === 9) times(() => {
+      const form = r.u32(); if (form > 7) fail('unknown kind of element segment');
+      if (!(form & 1)) { if (form & 2) r.leb(); expr(r); }                              // active: table and position
+      if (form & 4) { if (form & 3) element(); times(() => expr(r)); } else { if (form & 3) r.u8(); times(() => funcRef(r.u32())); }
+    });
+    if (s.id === 7) times(() => { const n = r.u32(), at = r.p; r.skip(n); const text = new TextDecoder().decode(r.raw(at)); r.u8(); r.leb(); if (text === 'blocks' || (needsGlobal && text === 'view_len')) fail(`the export "${text}" is reserved`); });
+  }
   const codeSection = secs.find(s => s.id === 10);                                     // first, it adds types
   const codeReader = codeSection && new Reader(codeSection.body);
   const code = codeSection && vecOf(codeReader, i => func(codeReader, types[funcType[imported + i]]));
@@ -318,7 +341,6 @@ export function lower(wasm, { index = 4, aligned = true, schemas = [] } = {}) {
     if (s.id) for (const id of [5, 6, 7]) if (extra[id] && rank(s.id) > rank(id)) append(id);
     if (s.id === 1) emit(1, [...uleb(types.length + addedTypes.length), ...types.flatMap(t => t.kind !== 'func' ? [0x60, 0, 0]  // view types become unused () -> () so indices stay valid
       : [0x60, ...vec(t.params), ...(viaGlobal(t) ? [1, I32] : vec(t.results))]), ...addedTypes.flat()]);
-    else if (s.id === 4) { if (s.body.includes(0x63) || s.body.includes(0x64)) { const q = new Reader(s.body); for (let n = q.u32(); n--;) { if (q.b[q.p] === 0x40) fail('tables with initialisers are not supported'); tableType(q); } } emit(4, s.body); }
     else if (s.id === 5 || s.id === 7) { const n = r.u32(); append(s.id, n, s.body.subarray(r.p)); }
     else if (s.id === 6) { const n = r.u32(), o = []; for (let i = n; i--;) { const t = valType(storageType(r), 'global'), m = r.u8(); o.push(...t, m, ...expr(r)); } append(6, n, o); }
     else if (s.id === 10) emit(10, code);
