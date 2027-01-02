@@ -891,8 +891,21 @@ The guest uses exactly the types of the `gc` option, so it doesn't know the diff
   rules, it isn't tested with hostile modules.
 - **It isn't for usual GC languages.** A module with mutable objects of its own is rejected, as the compiled code couldn't tell
   both kinds of references apart. These need support by the engine (arrays with external contents), or the copy.
-- **Lists with a fixed length** have the same GC type as others. So the pass needs the WIT type of the blocks, which is the
-  `schema` of `detach-checked`. It rejects a module if the same GC type would need two layouts.
+
+**Lists with a fixed length** have the same GC type as other lists. This is correct: a GC array knows its length, wasm has no array type
+with a static one, and lifting a `list<T, N>` traps if the length isn't N. A view has no object which could know the length, it
+consists of an address and a length. This has two consequences:
+
+- **Loading a list from a field or element** requires to know what is stored there: the elements, or their position and length. The pass takes this
+  from the WIT type of the blocks, which is the `schema` of `detach-checked`. It rejects a module if the same record or list type would
+  need both, for example with `list<list<f32>>` and `list<list<f32, 3>>`. Declaring separate types isn't a solution: they are equal for wasm, so an
+  optimizer can merge them.
+- **The adapter has to check the length** if a guest returns a view as `list<T, N>`, because its type only says that it is a list. For an argument the
+  adapter supplies N itself.
+
+Inside of a record such a list is a separate object, but so is a nested record or tuple. The difference is in arguments and results: a tuple is
+passed as N values, and with linear memory a `list<T, N>` as well, but with the `gc` option it is an array. Passing three `f32` to another instance
+takes 6.8 ns this way and 2.1 ns as values (V8 of Node 24, including the creation of the array).
 
 ## Open questions
 

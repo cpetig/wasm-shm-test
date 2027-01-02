@@ -42,7 +42,7 @@ A function whose only result is a list returns the address, and the length in th
 because synth has no multi-value.
 
 `list<T>` and `list<T, N>` have the same GC type, so only the schema tells where the elements are. If a module needs both layouts for the
-same type of a record or list it is rejected as ambiguous. Lists with a maximum length (`list<T, ..N>`) and v128 are not supported.
+same type of a record or list it is rejected as ambiguous. A function returning a `list<T, N>` returns any length, so the caller has to check that it is N. Lists with a maximum length (`list<T, ..N>`) and v128 are not supported.
 
 ## Accepted modules
 

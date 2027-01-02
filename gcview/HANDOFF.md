@@ -97,7 +97,8 @@ the same verdict as in Rust. synth 0.92.2 compiles `ref.test`, `ref.cast`, `br_o
 code was **not run**, neither in QEMU nor on the board.
 
 Lists with a fixed length have the same GC type as other lists. The layout is known for each field and element by the schema, and the pass rejects
-types which would need both. Bounded lists are still missing, they aren't part of the schema.
+types which would need both. The reasons are in [DESIGN.md](../DESIGN.md#languages-with-a-garbage-collector). There is no adapter yet, it has to check
+the length of a returned `list<T, N>`. Bounded lists are still missing, they aren't part of the schema.
 
 ## Result with synth
 
