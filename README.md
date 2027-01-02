@@ -461,6 +461,8 @@ This is a proof of concept. **Don't use the runtime in production.**
   there before is hidden while a block is attached, which is why storage must
   be dedicated to attachments.
 - `examples/bench` is only built for wasm so far.
+- Components with a 64 bit memory aren't supported, the generated code refuses to compile for wasm64
+  ([details](DESIGN.md#addresses-and-64-bit-memories)).
 - `publish` doesn't wait for slow subscribers, they lose the oldest messages. There is no
   option to wait for them instead. Blocking attachments are a planned extension.
 - The checked-in bindings under `pub-sub/rust-client/src` and

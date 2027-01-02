@@ -169,5 +169,18 @@ for (const [why, body, re] of [
 console.log('rejections: ok');
 const low = lower(gc); writeFileSync(new URL('consumer.lowered.wasm', import.meta.url), low);
 console.log(`sizes: ${gc.length} bytes with GC, ${low.length} lowered`);
+
+// The guest can have a 64 bit memory, the blocks keep their 32 bit addresses
+const wide = assemble(`(module (type $s (array i8)) (memory i64 1)
+  (func (export "go") (param $s (ref $s)) (param $i i32) (result i32)
+    local.get $i i64.extend_i32_u local.get $s local.get $i array.get_u $s i32.store
+    local.get $i i64.extend_i32_u i32.load local.get $s array.len i32.add))`);
+if (WebAssembly.validate(wide)) {
+  const { go, blocks } = new WebAssembly.Instance(new WebAssembly.Module(lower(wide))).exports;
+  new Uint8Array(blocks.buffer).set([10, 20, 30], 4096);
+  assert.deepEqual([0, 1, 2].map(i => go(4096, 3, i)), [13, 23, 33]); assert.throws(() => go(4096, 3, 3), WebAssembly.RuntimeError);
+  console.log('guest with a 64 bit memory: ok');
+} else console.log('guest with a 64 bit memory: skipped, needs Node 24');
+
 await import('./schema-test.mjs');
 await import('./hostile-test.mjs');

@@ -54,6 +54,8 @@ the types at run time, where a view is just an `i32`. For the same reason a modu
 This includes every module with mutable objects of its own, so usual compilers for GC languages need a copy instead.
 Modules with relocations (`--emit-relocs`) are rejected too, because the code offsets change.
 
+The memories of the module can have 64 bit addresses, the added one always has 32 bit.
+
 A function can still pass a view to an import or return it. The host has to keep the block attached
 that long.
 

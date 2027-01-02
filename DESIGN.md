@@ -469,7 +469,33 @@ the component remains `list<reading>`. That is what the rewriting can't provide:
    have to be page aligned. This is a decision of the system design, individual components can't solve it.
 8. **Built-ins.** `attach`, `detach`, `read` and `add-storage` refer to a linear
    memory, so they should be canonical built-ins with a `memory` option instead of
-   functions of a host interface.
+   functions of a host interface. Then an address is a value of the core function, with the size
+   this memory needs, and it isn't visible in WIT (see [below](#addresses-and-64-bit-memories)).
+
+### Addresses and 64 bit memories
+
+`attach` returns an address, and `add-storage` and `read` get one, but WIT has no type for it. So `address` is a resource which never
+exists: its handle is the address itself. It is used only because of the size of a handle:
+
+| | size of an address | size of a handle | |
+|---|---|---|---|
+| wasm32 | 32 bit | 32 bit | works |
+| native code, symmetric ABI | pointer | pointer | works |
+| wasm64 | 64 bit | 32 bit | **an address doesn't fit** |
+
+The canonical ABI supports 64 bit memories since 2026: pointers and lengths become `i64`, handles don't. A new type isn't planned,
+[because](https://github.com/WebAssembly/component-model/issues/22#issuecomment-3628116702) "there shouldn't be any integer 'pointers' flowing through WIT interfaces". A `u64`
+would work, but it is such an integer. Built-ins with a `memory` option solve this without a type: the existing ones which take a pointer already use
+`i32` or `i64` depending on the memory.
+
+Until then the generated code refuses to compile for wasm64, as it would cut off addresses without a warning. Everything else fits:
+
+- **The data is the same.** Offsets are relative and `u32` for all components, as in the native build, which has 64 bit pointers. So components with 32 and 64 bit
+  memories can share a block. In linear memory a list takes 8 or 16 bytes, so there they always need a copy.
+- **`bytes` is large enough.** The canonical ABI limits each list to less than 256 MiB, for 64 bit memories as well.
+- **[gcview](gcview/README.md)** accepts guests with a 64 bit memory (tested), the blocks are in a memory of their own.
+
+Nothing of this is tested with a 64 bit component: wasm-tools can create them, but Wasmtime can't run them yet (January 2027).
 
 ### Checking the contents
 
@@ -918,9 +944,8 @@ takes 6.8 ns this way and 2.1 ns as values (V8 of Node 24, including the creatio
 - **Several memories.** With multi-memory a component has more than one linear
   memory. `add-storage` and `attach` would need to name the memory, which the
   canonical ABI's `memory` option could provide.
-- **memory64.** `bytes` is `u32`; blocks larger than 4 GiB or 64-bit memories
-  need a wider type. The component model spec now has rules for memory64
-  (not implemented yet), which `add-storage` and `attach` should follow.
+- **memory64.** `address` doesn't work with 64 bit memories, this needs built-ins. The data and its
+  sizes fit, see [Addresses and 64 bit memories](#addresses-and-64-bit-memories).
 - **Threads.** With shared-everything threads several threads of one
   component could attach the same block. Read attachments generalize; write
   attachments need a per-thread or per-task owner.

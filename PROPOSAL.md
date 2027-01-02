@@ -82,6 +82,8 @@ the core signatures would be
 (func (param $readings i32) (param $threshold f32) (param $buffer i32) (result i32))
 ```
 
+Handles are always `i32`. With a 64 bit memory the addresses (`$ret`, and the result of the lifted function) are `i64`.
+
 - **Parameters** which contain a list or string become a borrowed handle of a lease, one for each parameter. All others
   are passed as before.
 - **Results:** the caller hands over an empty block, the callee returns a block with the result. This can be any block, and there is no
@@ -99,10 +101,12 @@ the core signatures would be
   with a larger block, and the user doesn't notice. Functions which take ownership of a handle, stream or future can't be repeated. They
   return just a `memory-block`, and the callee has to allocate one if necessary.
 - **Streams and futures** of such types: each element is a lease, so that several subscribers can share it.
-- **Layout:** the layout of the canonical ABI for 32 bit memories, except that the pointer of a list or string is an
+- **Layout:** for all components the layout of the canonical ABI for 32 bit memories, except that the pointer of a list or string is an
   unsigned offset from its own position, always forward ([#398](https://github.com/WebAssembly/component-model/issues/398)).
   Blocks start at a multiple of 8 bytes. So the data is independent of its address. The data of different lists and strings
   must not overlap, and the offset of an empty one is ignored.
+- **Different memories:** the layout doesn't depend on the component, so one with a 64 bit memory can share a block with one with a 32 bit
+  memory. In linear memory a list takes 8 or 16 bytes, so these two always need a copy.
 - **The callee decides about access.** It can attach, copy or only forward an argument.
 
 ### Lending a value: `borrow<T>`
@@ -208,8 +212,11 @@ several hops or readers, with borrowed values, or with permanent mappings. That 
 
 ## Open points
 
-1. **Built-ins or resource?** `attach`, `read` and donating address space refer to a linear memory. In the prototype they are functions of a
-   host interface, which only works by using internals of the engine. They should be canonical built-ins with a `memory` option.
+1. **Built-ins.** `attach`, `read` and donating address space refer to a linear memory, so they should be canonical built-ins with a `memory`
+   option. Then an address is an `i32` or `i64` of the core function, depending on this memory, as for the existing built-ins. WIT has no type for
+   it, [and doesn't need one](https://github.com/WebAssembly/component-model/issues/22#issuecomment-3628116702): blocks and leases are handles,
+   and no address leaves the component. In the prototype these are functions of a host interface, which use internals of the engine, and a handle as
+   the address. This can't work with 64 bit memories. Which names and signatures should the built-ins have?
 2. **The end of a borrow.** A resource can't be dropped while it is lent to a call, this has to last until the caller drops a borrowed
    result. The prototype doesn't check it. Should functions which aren't methods be able to lend something, for example of an argument?
 3. **Handles inside of the data.** The index of a resource or stream is only valid in one component. Exclude such types at first?
@@ -217,7 +224,8 @@ several hops or readers, with borrowed values, or with permanent mappings. That 
 5. **Padding and leftovers.** A reused block still contains old data in padding and after the valid bytes, up to the end of
    the page. In the prototype the host clears both when the writer detaches, and the rest for a new owner. Should this be required?
 6. **Page size.** Locks are per byte, protection is per page. Should partitions between components be page aligned?
-7. **64 bit memories** need wider sizes, and perhaps a second layout.
+7. **Large blocks.** Sizes and offsets are `u32`, also with 64 bit memories. This is sufficient, as the canonical ABI limits each list to less than
+   256 MiB for all memories. Should the layout be prepared for more?
 
 ## State of the prototype
 
@@ -225,7 +233,7 @@ several hops or readers, with borrowed values, or with permanent mappings. That 
   [wit-bindgen fork](https://github.com/cpetig/wit-bindgen/tree/shared-memory) for Rust, C++ and C generates the signatures above, as handles of a
   host resource and not as a canonical option. `borrow<T>` needs a
   [fork of wit-parser](https://github.com/cpetig/wasm-tools/tree/symmetric), there is no binary encoding.
-- **Missing:** the canonical option itself, and copying between different options. This includes languages with a garbage collector: apart from the
+- **Missing:** the canonical option itself, 64 bit memories, and copying between different options. This includes languages with a garbage collector: apart from the
   experiment above this is only a [design](https://github.com/cpetig/wasm-shm-test/blob/main/DESIGN.md#languages-with-a-garbage-collector).
 
 ## Questions

@@ -11,7 +11,7 @@ function parse(src) {
   p++; return list();
 }
 const NUM = { i32: 0x7f, i64: 0x7e, f32: 0x7d, f64: 0x7c, i16: 0x77, i8: 0x78, anyref: 0x6e, eqref: 0x6d, funcref: 0x70 };
-const OPS = { unreachable: 0, nop: 1, end: 0xb, else: 5, return: 0xf, drop: 0x1a, 'ref.eq': 0xd3, 'i32.eqz': 0x45, 'i32.eq': 0x46, 'i32.ne': 0x47, 'i32.lt_s': 0x48, 'i32.lt_u': 0x49, 'i32.ge_u': 0x4f, 'f32.gt': 0x5e, 'i32.add': 0x6a, 'i32.sub': 0x6b, 'i32.mul': 0x6c, 'i64.shr_u': 0x88, 'i32.wrap_i64': 0xa7, 'i32.reinterpret_f32': 0xbc, 'i64.reinterpret_f64': 0xbd };
+const OPS = { unreachable: 0, nop: 1, end: 0xb, else: 5, return: 0xf, drop: 0x1a, 'ref.eq': 0xd3, 'i32.eqz': 0x45, 'i32.eq': 0x46, 'i32.ne': 0x47, 'i32.lt_s': 0x48, 'i32.lt_u': 0x49, 'i32.ge_u': 0x4f, 'f32.gt': 0x5e, 'i32.add': 0x6a, 'i32.sub': 0x6b, 'i32.mul': 0x6c, 'i64.shr_u': 0x88, 'i32.wrap_i64': 0xa7, 'i64.extend_i32_u': 0xad, 'i32.reinterpret_f32': 0xbc, 'i64.reinterpret_f64': 0xbd };
 const GC = { 'struct.new': 0, 'struct.get': 2, 'struct.get_s': 3, 'struct.get_u': 4, 'struct.set': 5, 'array.new_fixed': 8, 'array.get': 11, 'array.get_s': 12, 'array.get_u': 13, 'array.len': 15, 'ref.test': 20, 'ref.cast': 22, br_on_cast: 24, br_on_cast_fail: 25 };
 export function assemble(src) {
   const [, ...forms] = parse(src);
@@ -25,7 +25,7 @@ export function assemble(src) {
   const comp = d => d[0] === 'sub' ? [d.includes('final') ? 0x4f : 0x50, ...vec(d.slice(1, -1).filter(x => x !== 'final').map(x => uleb(idx('type', x)))), ...comp(d.at(-1))]
     : d[0] === 'func' ? [0x60, ...['param', 'result'].flatMap(k => vec(d.slice(1).filter(x => x[0] === k).flatMap(x => x.slice(1)).map(ty)))] : d[0] === 'array' ? [0x5e, ...fld(d[1])] : [0x5f, ...vec(d.slice(1).map(x => fld(x[1])))];
   for (const f of forms) if (group(f).length) types.push([...(f[0] === 'rec' ? [0x4e, ...uleb(f.length - 1)] : []), ...group(f).flatMap(t => comp(t[2]))]);
-  for (const f of forms) if (f[0] === 'memory') mems.push([0, ...uleb(+f[1])]);
+  for (const f of forms) if (f[0] === 'memory') mems.push(f[1] === 'i64' ? [4, ...uleb(+f[2])] : [0, ...uleb(+f[1])]);
   let g = 0; for (const f of forms) if (f[0] === 'global') names.global[f[1]] = g++;
   for (const f of forms) if (f[0] === 'func') {
     let p = 1; const F = { locals: {}, params: [], results: [], decl: [], body: [] };
